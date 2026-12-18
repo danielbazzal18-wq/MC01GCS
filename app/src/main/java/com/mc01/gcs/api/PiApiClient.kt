@@ -15,8 +15,8 @@ class PiApiClient(private var host: String = "192.168.4.1:8000") {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
         .build()
 
     private var ws: WebSocket? = null
@@ -58,6 +58,19 @@ class PiApiClient(private var host: String = "192.168.4.1:8000") {
 
     fun postMission(mission: MissionPayload, onResult: (Boolean, String) -> Unit) {
         postJson("/mission", mission, onResult)
+    }
+
+    fun uploadMapFile(file: File, mapType: String, onResult: (Boolean, String) -> Unit) {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("type", mapType)
+            .addFormDataPart(
+                "file",
+                file.name,
+                file.asRequestBody("application/octet-stream".toMediaType())
+            )
+            .build()
+        val req = Request.Builder().url("${baseUrl()}/maps/upload").post(body).build()
+        enqueue(req, onResult)
     }
 
     fun testServo(channel: Int, pwm: Int, durationMs: Int = 1000, onResult: (Boolean, String) -> Unit) {
