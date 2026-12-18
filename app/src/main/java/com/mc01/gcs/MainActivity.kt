@@ -153,6 +153,7 @@ private fun Mc01GcsApp(
             }
         )
 
+        // Compact single-row tabs to maximize usable landscape height
         TabRow(selectedTabIndex = selectedTab.ordinal) {
             GcsTab.entries.forEach { tab ->
                 val icon = when (tab) {
@@ -164,9 +165,16 @@ private fun Mc01GcsApp(
                 Tab(
                     selected = selectedTab == tab,
                     onClick = { selectedTab = tab },
-                    text = { Text(tab.label, maxLines = 1) },
-                    icon = { Icon(icon, contentDescription = tab.label, modifier = Modifier.size(18.dp)) }
-                )
+                    modifier = Modifier.height(38.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(icon, contentDescription = tab.label, modifier = Modifier.size(16.dp))
+                        Text(tab.label, fontSize = 13.sp, maxLines = 1)
+                    }
+                }
             }
         }
 
@@ -174,7 +182,7 @@ private fun Mc01GcsApp(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(8.dp)
+                .padding(6.dp)
         ) {
             when (selectedTab) {
                 GcsTab.HUD -> HudTab(
@@ -233,7 +241,7 @@ private fun Mc01GcsApp(
                 text = statusMessage,
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
             )
         }
     }
@@ -251,7 +259,7 @@ private fun TopStatusBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -261,7 +269,7 @@ private fun TopStatusBar(
                     .clip(CircleShape)
                     .background(if (wsConnected) Color(0xFF4CAF50) else Color(0xFFE53935))
             )
-            Text("MC-01 GCS", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text("MC-01 GCS", fontWeight = FontWeight.Bold, fontSize = 14.sp)
 
             val armColor = if (fc.armed) Color(0xFFD32F2F) else Color(0xFF2E7D32)
             Surface(color = armColor, shape = CircleShape) {
@@ -270,7 +278,7 @@ private fun TopStatusBar(
                     color = Color.White,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp)
                 )
             }
 
@@ -284,12 +292,12 @@ private fun TopStatusBar(
             Button(
                 onClick = onStopAll,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                modifier = Modifier.height(30.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                modifier = Modifier.height(28.dp)
             ) {
-                Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("STOP", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("STOP", fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -317,7 +325,7 @@ private fun HudTab(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(12.dp),
+                    .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -342,7 +350,7 @@ private fun HudTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Card(modifier = Modifier.weight(1f)) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("CoreWing F405 (FC)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
                     MetricRow("FC Link", if (fc.connected) "Online" else "Offline")
@@ -357,7 +365,7 @@ private fun HudTab(
             }
 
             Card(modifier = Modifier.weight(1f)) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Orange Pi Zero 3W", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
                     MetricRow("Active Stage", pi.stage)
@@ -401,11 +409,21 @@ private fun MapTab(
     var syncToFc by remember { mutableStateOf(true) }
     var mapViewRef by remember { mutableStateOf<MapView?>(null) }
     var lastLoadedOfflinePath by remember { mutableStateOf<String?>(null) }
+    var showMapSettings by remember { mutableStateOf(false) }
+    var waypointPendingDelete by remember { mutableStateOf<Waypoint?>(null) }
 
     val latestWaypoints by rememberUpdatedState(waypoints)
     val latestCruiseAlt by rememberUpdatedState(cruiseAltText)
     val latestNextAction by rememberUpdatedState(nextAction)
     val latestOnWaypointsChange by rememberUpdatedState(onWaypointsChange)
+
+    fun removeWaypointAt(seqToRemove: Int) {
+        val updated = latestWaypoints
+            .filterNot { it.seq == seqToRemove }
+            .mapIndexed { idx, item -> item.copy(seq = idx) }
+        latestOnWaypointsChange(updated)
+        onStatus("Removed WP$seqToRemove (${updated.size} remaining)")
+    }
 
     val mbtilesPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -421,9 +439,93 @@ private fun MapTab(
         }
     }
 
+    // Confirm removal when user taps a waypoint marker directly on the map
+    waypointPendingDelete?.let { targetWp ->
+        AlertDialog(
+            onDismissRequest = { waypointPendingDelete = null },
+            title = { Text("Remove WP${targetWp.seq}?") },
+            text = {
+                Text(
+                    "${fmt(targetWp.lat, 5)}, ${fmt(targetWp.lon, 5)}
+Alt: ${targetWp.alt_m} m • Action: ${targetWp.action}"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        removeWaypointAt(targetWp.seq)
+                        waypointPendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { waypointPendingDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Map / Files / Altitude settings dialog so the waypoint list always stays visible in landscape
+    if (showMapSettings) {
+        AlertDialog(
+            onDismissRequest = { showMapSettings = false },
+            title = { Text("Map & Mission Settings") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { mbtilesPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Load Local .mbtiles Map")
+                    }
+                    OutlinedTextField(
+                        value = cruiseAltText,
+                        onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
+                        label = { Text("Default Waypoint Altitude (m)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = mapFileName,
+                        onValueChange = onMapFileNameChange,
+                        label = { Text("Pi Map File (.mbtiles)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = demFileName,
+                        onValueChange = onDemFileNameChange,
+                        label = { Text("Pi DEM File (.mbtiles)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Sync waypoints to CoreWing FC", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Switch(checked = syncToFc, onCheckedChange = { syncToFc = it })
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showMapSettings = false }) {
+                    Text("Done")
+                }
+            }
+        )
+    }
+
     Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         // Map Panel
-        Box(modifier = Modifier.weight(1.4f).fillMaxHeight()) {
+        Box(modifier = Modifier.weight(1.35f).fillMaxHeight()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
@@ -444,6 +546,7 @@ private fun MapTab(
                                         action = latestNextAction
                                     )
                                     latestOnWaypointsChange(updated)
+                                    onStatus("Added WP${updated.lastIndex} (${fmt(p.latitude, 5)}, ${fmt(p.longitude, 5)})")
                                 }
                                 return true
                             }
@@ -491,6 +594,10 @@ private fun MapTab(
                             position = GeoPoint(wp.lat, wp.lon)
                             title = "WP${wp.seq} • ${wp.action} • ${wp.alt_m}m"
                             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                            setOnMarkerClickListener { _, _ ->
+                                waypointPendingDelete = wp
+                                true
+                            }
                         }
                         mapView.overlays.add(marker)
                     }
@@ -532,110 +639,121 @@ private fun MapTab(
             }
         }
 
-        // Waypoints & Mission Panel
+        // Compact Waypoints & Mission Panel (always keeps waypoint delete controls & Send visible)
         Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(
-                        onClick = { mbtilesPicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Load .mbtiles", fontSize = 12.sp, maxLines = 1)
-                    }
-                    OutlinedTextField(
-                        value = cruiseAltText,
-                        onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
-                        label = { Text("Alt (m)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.width(88.dp)
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(
-                        value = mapFileName,
-                        onValueChange = onMapFileNameChange,
-                        label = { Text("Pi Map File") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = demFileName,
-                        onValueChange = onDemFileNameChange,
-                        label = { Text("Pi DEM File") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Tap:", fontSize = 12.sp)
                     FilterChip(
                         selected = nextAction == "NAV",
                         onClick = { nextAction = "NAV" },
-                        label = { Text("NAV", fontSize = 11.sp) }
+                        label = { Text("NAV", fontSize = 11.sp) },
+                        modifier = Modifier.height(30.dp)
                     )
                     FilterChip(
                         selected = nextAction == "STAGE2_HANDOFF",
                         onClick = { nextAction = "STAGE2_HANDOFF" },
-                        label = { Text("S2 HANDOFF", fontSize = 11.sp) }
+                        label = { Text("S2", fontSize = 11.sp) },
+                        modifier = Modifier.height(30.dp)
                     )
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = { showMapSettings = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = "Map settings", modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("${cruiseAltText.ifEmpty { "80" }}m / Files", fontSize = 11.sp, maxLines = 1)
+                    }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Sync waypoints to CoreWing FC", fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Switch(checked = syncToFc, onCheckedChange = { syncToFc = it })
-                }
+                Text(
+                    text = "Map: $mapFileName • FC Sync: ${if (syncToFc) "ON" else "OFF"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
 
                 HorizontalDivider()
 
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    items(waypoints, key = { "${it.seq}-${it.lat}-${it.lon}" }) { wp ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${wp.action})",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = {
-                                    val filtered = waypoints
-                                        .filterNot { it.seq == wp.seq }
-                                        .mapIndexed { idx, item -> item.copy(seq = idx) }
-                                    onWaypointsChange(filtered)
-                                },
-                                modifier = Modifier.size(28.dp)
+                if (waypoints.isEmpty()) {
+                    Box(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Tap the map to add waypoints.
+Tap any marker or trash icon to remove.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(waypoints, key = { "${it.seq}-${it.lat}-${it.lon}" }) { wp ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.Delete, contentDescription = "Remove", modifier = Modifier.size(16.dp))
+                                Text(
+                                    "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${if (wp.action == "STAGE2_HANDOFF") "S2" else "NAV"})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { removeWaypointAt(wp.seq) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Remove WP${wp.seq}",
+                                        tint = Color(0xFFEF5350),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        onClick = { onWaypointsChange(emptyList()) },
-                        enabled = waypoints.isNotEmpty()
+                        onClick = {
+                            if (waypoints.isNotEmpty()) {
+                                val removedSeq = waypoints.last().seq
+                                onWaypointsChange(waypoints.dropLast(1))
+                                onStatus("Undid WP$removedSeq")
+                            }
+                        },
+                        enabled = waypoints.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Clear")
+                        Text("Undo", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onWaypointsChange(emptyList())
+                            onStatus("Cleared all waypoints")
+                        },
+                        enabled = waypoints.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Clear", fontSize = 11.sp)
                     }
                     Button(
                         onClick = {
@@ -652,9 +770,10 @@ private fun MapTab(
                             }
                         },
                         enabled = waypoints.isNotEmpty(),
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(34.dp)
                     ) {
-                        Text("Send Mission")
+                        Text("Send (${waypoints.size})", fontSize = 12.sp)
                     }
                 }
             }
@@ -680,7 +799,7 @@ private fun TestsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (armed) {
             Surface(color = Color(0xFFB71C1C), modifier = Modifier.fillMaxWidth()) {
@@ -688,7 +807,8 @@ private fun TestsTab(
                     text = "AIRCRAFT IS ARMED — Pre-flight servo and motor tests are locked.",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(10.dp)
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(8.dp)
                 )
             }
         }
@@ -697,16 +817,17 @@ private fun TestsTab(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Taileron Servo Test Card
+            // 4-Channel Servo Test Card (CH2-CH5: 2 tailerons + 2 expansion servos)
             Card(modifier = Modifier.weight(1f)) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("SDS2101 Taileron Test", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Servo Test (4 Channels)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(2, 3, 4).forEach { ch ->
+                        listOf(2, 3, 4, 5).forEach { ch ->
                             FilterChip(
                                 selected = servoChannel == ch,
                                 onClick = { servoChannel = ch },
-                                label = { Text("CH$ch") }
+                                label = { Text("CH$ch", fontSize = 11.sp) },
+                                modifier = Modifier.height(30.dp)
                             )
                         }
                     }
@@ -716,7 +837,8 @@ private fun TestsTab(
                         value = servoPwm,
                         onValueChange = { servoPwm = it },
                         valueRange = 1000f..2000f,
-                        enabled = !armed
+                        enabled = !armed,
+                        modifier = Modifier.height(34.dp)
                     )
 
                     Text("Duration: ${servoDurationMs.roundToInt()} ms", style = MaterialTheme.typography.bodySmall)
@@ -724,9 +846,11 @@ private fun TestsTab(
                         value = servoDurationMs,
                         onValueChange = { servoDurationMs = it },
                         valueRange = 300f..3000f,
-                        enabled = !armed
+                        enabled = !armed,
+                        modifier = Modifier.height(34.dp)
                     )
 
+                    Spacer(Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
@@ -739,9 +863,10 @@ private fun TestsTab(
                                 }
                             },
                             enabled = !armed,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                         ) {
-                            Text("Test Servo")
+                            Text("Test CH$servoChannel", fontSize = 12.sp)
                         }
                         OutlinedButton(
                             onClick = {
@@ -750,9 +875,11 @@ private fun TestsTab(
                                     onStatus(if (ok) "Servos centered (1500 µs)" else "Center error: $body")
                                 }
                             },
-                            enabled = !armed
+                            enabled = !armed,
+                            modifier = Modifier.height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                         ) {
-                            Text("Center")
+                            Text("Center", fontSize = 12.sp)
                         }
                     }
                 }
@@ -760,9 +887,9 @@ private fun TestsTab(
 
             // Rear Motor Test Card
             Card(modifier = Modifier.weight(1f)) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Rear Motor Test (Capped ≤ 20%)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Rear Motor Test (Capped ≤ 20%)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(30.dp)) {
                         Checkbox(
                             checked = propRemovedConfirmed,
                             onCheckedChange = { propRemovedConfirmed = it },
@@ -780,7 +907,8 @@ private fun TestsTab(
                         value = motorThrottlePct,
                         onValueChange = { motorThrottlePct = it },
                         valueRange = 0f..20f,
-                        enabled = !armed
+                        enabled = !armed,
+                        modifier = Modifier.height(34.dp)
                     )
 
                     Text("Duration: ${motorDurationMs.roundToInt()} ms", style = MaterialTheme.typography.bodySmall)
@@ -788,9 +916,11 @@ private fun TestsTab(
                         value = motorDurationMs,
                         onValueChange = { motorDurationMs = it },
                         valueRange = 200f..3000f,
-                        enabled = !armed
+                        enabled = !armed,
+                        modifier = Modifier.height(34.dp)
                     )
 
+                    Spacer(Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
@@ -802,9 +932,10 @@ private fun TestsTab(
                                 }
                             },
                             enabled = !armed && propRemovedConfirmed,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                         ) {
-                            Text("Run Motor")
+                            Text("Run Motor", fontSize = 12.sp)
                         }
                         Button(
                             onClick = {
@@ -812,9 +943,11 @@ private fun TestsTab(
                                     onStatus(if (ok) "Emergency stop sent" else "Stop error: $body")
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                            modifier = Modifier.height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
                         ) {
-                            Text("STOP")
+                            Text("STOP", fontSize = 12.sp)
                         }
                     }
                 }
