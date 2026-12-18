@@ -446,8 +446,7 @@ private fun MapTab(
             title = { Text("Remove WP${targetWp.seq}?") },
             text = {
                 Text(
-                    "${fmt(targetWp.lat, 5)}, ${fmt(targetWp.lon, 5)}
-Alt: ${targetWp.alt_m} m • Action: ${targetWp.action}"
+                    "${fmt(targetWp.lat, 5)}, ${fmt(targetWp.lon, 5)}\nAlt: ${targetWp.alt_m} m • Action: ${targetWp.action}"
                 )
             },
             confirmButton = {
@@ -691,8 +690,7 @@ Alt: ${targetWp.alt_m} m • Action: ${targetWp.action}"
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Tap the map to add waypoints.
-Tap any marker or trash icon to remove.",
+                            text = "Tap the map to add waypoints.\nTap any marker or trash icon to remove.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1075,11 +1073,7 @@ private fun VisionStage2Tab(
                                     view.stopLoading()
                                     view.loadUrl("about:blank")
                                 } else {
-                                    val html = """
-                                        <html><body style="margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100vh;">
-                                        <img src="$activeStreamUrl" style="max-width:100%;max-height:100%;object-fit:contain;" />
-                                        </body></html>
-                                    """.trimIndent()
+                                    val html = "<html><body style='margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100vh;'><img src='$activeStreamUrl' style='max-width:100%;max-height:100%;object-fit:contain;' /></body></html>"
                                     view.loadDataWithBaseURL(apiClient.baseUrl(), html, "text/html", "utf-8", null)
                                 }
                             }
