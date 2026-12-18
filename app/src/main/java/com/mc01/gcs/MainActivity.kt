@@ -1,0 +1,1151 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package com.mc01.gcs
+
+import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.mc01.gcs.api.*
+import org.osmdroid.config.Configuration
+import org.osmdroid.events.MapEventsReceiver
+import org.osmdroid.tileprovider.modules.OfflineTileProvider
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.util.SimpleRegisterReceiver
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.MapEventsOverlay
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
+import java.io.File
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var apiClient = PiApiClient("192.168.4.1:8000")
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Configure osmdroid storage inside app-private filesDir (no external storage permissions needed)
+        val osmdroidBase = File(filesDir, "osmdroid").apply { mkdirs() }
+        val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
+        Configuration.getInstance().apply {
+            load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+            userAgentValue = packageName
+            osmdroidBasePath = osmdroidBase
+            osmdroidTileCache = osmdroidCache
+        }
+
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Mc01GcsApp(
+                        initialClient = apiClient,
+                        mainHandler = mainHandler,
+                        onClientReplaced = { apiClient = it }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        apiClient.disconnectTelemetry()
+        super.onDestroy()
+    }
+}
+
+private enum class GcsTab(val label: String) {
+    HUD("HUD"),
+    MAP("Map"),
+    TESTS("Tests"),
+    VISION("Vision / S2")
+}
+
+@Composable
+private fun Mc01GcsApp(
+    initialClient: PiApiClient,
+    mainHandler: Handler,
+    onClientReplaced: (PiApiClient) -> Unit
+) {
+    var apiHost by remember { mutableStateOf("192.168.4.1:8000") }
+    var apiClient by remember { mutableStateOf(initialClient) }
+    var wsConnected by remember { mutableStateOf(false) }
+    var telemetry by remember { mutableStateOf(TelemetryPacket()) }
+    var statusMessage by remember { mutableStateOf("Disconnected — connect to Orange Pi Wi-Fi") }
+    var selectedTab by remember { mutableStateOf(GcsTab.HUD) }
+
+    // Shared mission state across tabs
+    var waypoints by remember { mutableStateOf(listOf<Waypoint>()) }
+    var mapFileName by remember { mutableStateOf("flight_zone_z18.mbtiles") }
+    var demFileName by remember { mutableStateOf("elevation_z13.mbtiles") }
+    var offlineMapFile by remember { mutableStateOf<File?>(null) }
+
+    fun postStatus(msg: String) {
+        mainHandler.post { statusMessage = msg }
+    }
+
+    fun reconnect(host: String) {
+        val cleanHost = host.trim().removePrefix("http://").removePrefix("ws://").trimEnd('/')
+        if (cleanHost.isEmpty()) return
+        apiClient.disconnectTelemetry()
+        val next = PiApiClient(cleanHost)
+        apiClient = next
+        onClientReplaced(next)
+        postStatus("Connecting to $cleanHost...")
+        next.connectTelemetry(
+            onPacket = { pkt -> mainHandler.post { telemetry = pkt } },
+            onStateChange = { connected ->
+                mainHandler.post {
+                    wsConnected = connected
+                    statusMessage = if (connected) "Connected to $cleanHost" else "Telemetry disconnected"
+                }
+            }
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        reconnect(apiHost)
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Persistent compact top telemetry bar
+        TopStatusBar(
+            wsConnected = wsConnected,
+            telemetry = telemetry,
+            onStopAll = {
+                apiClient.stopTests { ok, body ->
+                    postStatus(if (ok) "All tests stopped" else "Stop failed: $body")
+                }
+            }
+        )
+
+        TabRow(selectedTabIndex = selectedTab.ordinal) {
+            GcsTab.entries.forEach { tab ->
+                val icon = when (tab) {
+                    GcsTab.HUD -> Icons.Default.Dashboard
+                    GcsTab.MAP -> Icons.Default.Map
+                    GcsTab.TESTS -> Icons.Default.Build
+                    GcsTab.VISION -> Icons.Default.Videocam
+                }
+                Tab(
+                    selected = selectedTab == tab,
+                    onClick = { selectedTab = tab },
+                    text = { Text(tab.label, maxLines = 1) },
+                    icon = { Icon(icon, contentDescription = tab.label, modifier = Modifier.size(18.dp)) }
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(8.dp)
+        ) {
+            when (selectedTab) {
+                GcsTab.HUD -> HudTab(
+                    host = apiHost,
+                    onHostChange = { apiHost = it },
+                    wsConnected = wsConnected,
+                    telemetry = telemetry,
+                    onConnect = { reconnect(apiHost) },
+                    onDisconnect = {
+                        apiClient.disconnectTelemetry()
+                        wsConnected = false
+                        postStatus("Disconnected manually")
+                    }
+                )
+
+                GcsTab.MAP -> MapTab(
+                    apiClient = apiClient,
+                    mainHandler = mainHandler,
+                    telemetry = telemetry,
+                    waypoints = waypoints,
+                    onWaypointsChange = { waypoints = it },
+                    mapFileName = mapFileName,
+                    onMapFileNameChange = { mapFileName = it },
+                    demFileName = demFileName,
+                    onDemFileNameChange = { demFileName = it },
+                    offlineMapFile = offlineMapFile,
+                    onOfflineMapLoaded = { file ->
+                        offlineMapFile = file
+                        mapFileName = file.name
+                    },
+                    onStatus = ::postStatus
+                )
+
+                GcsTab.TESTS -> TestsTab(
+                    apiClient = apiClient,
+                    armed = telemetry.fc.armed,
+                    onStatus = ::postStatus
+                )
+
+                GcsTab.VISION -> VisionStage2Tab(
+                    apiClient = apiClient,
+                    mainHandler = mainHandler,
+                    telemetry = telemetry,
+                    isTabVisible = true,
+                    onStatus = ::postStatus
+                )
+            }
+        }
+
+        // Compact status footer
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopStatusBar(
+    wsConnected: Boolean,
+    telemetry: TelemetryPacket,
+    onStopAll: () -> Unit
+) {
+    val fc = telemetry.fc
+    val pi = telemetry.pi
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(if (wsConnected) Color(0xFF4CAF50) else Color(0xFFE53935))
+            )
+            Text("MC-01 GCS", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+
+            val armColor = if (fc.armed) Color(0xFFD32F2F) else Color(0xFF2E7D32)
+            Surface(color = armColor, shape = CircleShape) {
+                Text(
+                    text = if (fc.armed) "ARMED" else "DISARMED",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+
+            Text("Mode: ${fc.mode}", fontSize = 12.sp)
+            Text("VBAT: ${fmt(fc.vbat, 2)} V", fontSize = 12.sp)
+            Text("GPS: ${fc.sats} sats", fontSize = 12.sp)
+            Text("Stage: ${pi.stage}", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            Button(
+                onClick = onStopAll,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.height(30.dp)
+            ) {
+                Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("STOP", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudTab(
+    host: String,
+    onHostChange: (String) -> Unit,
+    wsConnected: Boolean,
+    telemetry: TelemetryPacket,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    val fc = telemetry.fc
+    val pi = telemetry.pi
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = onHostChange,
+                    label = { Text("Orange Pi Host:Port") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(onClick = onConnect) {
+                    Text(if (wsConnected) "Reconnect" else "Connect")
+                }
+                OutlinedButton(onClick = onDisconnect, enabled = wsConnected) {
+                    Text("Disconnect")
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Card(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("CoreWing F405 (FC)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    MetricRow("FC Link", if (fc.connected) "Online" else "Offline")
+                    MetricRow("Armed", if (fc.armed) "YES" else "No")
+                    MetricRow("Flight Mode", fc.mode)
+                    MetricRow("Battery", "${fmt(fc.vbat, 2)} V")
+                    MetricRow("Roll / Pitch / Yaw", "${fmt(fc.roll, 1)}° / ${fmt(fc.pitch, 1)}° / ${fmt(fc.yaw, 1)}°")
+                    MetricRow("Baro Alt", "${fmt(fc.baro_alt, 1)} m")
+                    MetricRow("GPS Fix / Sats", "Fix ${fc.gps_fix} (${fc.sats})")
+                    MetricRow("Position", "${fmt(fc.lat, 6)}, ${fmt(fc.lon, 6)}")
+                }
+            }
+
+            Card(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Orange Pi Zero 3W", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    MetricRow("Active Stage", pi.stage)
+                    MetricRow("CPU Temp", "${fmt(pi.cpu_temp, 1)} °C")
+                    MetricRow("Free Storage", "${pi.storage_free_mb} MB")
+                    MetricRow("Stage 1 Match Conf", fmt(pi.stage1_match_conf, 2))
+                    MetricRow("Stage 2 FPS", fmt(pi.stage2_fps, 1))
+                    MetricRow("Active Model", pi.active_model.ifEmpty { "None" })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun MapTab(
+    apiClient: PiApiClient,
+    mainHandler: Handler,
+    telemetry: TelemetryPacket,
+    waypoints: List<Waypoint>,
+    onWaypointsChange: (List<Waypoint>) -> Unit,
+    mapFileName: String,
+    onMapFileNameChange: (String) -> Unit,
+    demFileName: String,
+    onDemFileNameChange: (String) -> Unit,
+    offlineMapFile: File?,
+    onOfflineMapLoaded: (File) -> Unit,
+    onStatus: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var cruiseAltText by remember { mutableStateOf("80") }
+    var nextAction by remember { mutableStateOf("NAV") }
+    var syncToFc by remember { mutableStateOf(true) }
+    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+    var lastLoadedOfflinePath by remember { mutableStateOf<String?>(null) }
+
+    val latestWaypoints by rememberUpdatedState(waypoints)
+    val latestCruiseAlt by rememberUpdatedState(cruiseAltText)
+    val latestNextAction by rememberUpdatedState(nextAction)
+    val latestOnWaypointsChange by rememberUpdatedState(onWaypointsChange)
+
+    val mbtilesPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            onStatus("Copying offline .mbtiles map...")
+            copyUriToAppFileAsync(context, uri, "maps", mainHandler) { file, err ->
+                if (file != null) {
+                    onOfflineMapLoaded(file)
+                    onStatus("Loaded offline map: ${file.name}")
+                } else {
+                    onStatus("Failed to load map: $err")
+                }
+            }
+        }
+    }
+
+    Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Map Panel
+        Box(modifier = Modifier.weight(1.4f).fillMaxHeight()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    MapView(ctx).apply {
+                        setTileSource(TileSourceFactory.MAPNIK)
+                        setMultiTouchControls(true)
+                        controller.setZoom(15.0)
+                        controller.setCenter(GeoPoint(33.8938, 35.5018))
+                        val tapOverlay = MapEventsOverlay(object : MapEventsReceiver {
+                            override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
+                                if (p != null) {
+                                    val alt = latestCruiseAlt.toIntOrNull() ?: 80
+                                    val updated = latestWaypoints + Waypoint(
+                                        seq = latestWaypoints.size,
+                                        lat = p.latitude,
+                                        lon = p.longitude,
+                                        alt_m = alt,
+                                        action = latestNextAction
+                                    )
+                                    latestOnWaypointsChange(updated)
+                                }
+                                return true
+                            }
+
+                            override fun longPressHelper(p: GeoPoint?): Boolean = false
+                        })
+                        overlays.add(tapOverlay)
+                        onResume()
+                        mapViewRef = this
+                    }
+                },
+                update = { mapView ->
+                    // Load local .mbtiles archive only when changed
+                    val mapFile = offlineMapFile
+                    if (mapFile != null && mapFile.absolutePath != lastLoadedOfflinePath) {
+                        runCatching {
+                            val provider = OfflineTileProvider(
+                                SimpleRegisterReceiver(context),
+                                arrayOf(mapFile)
+                            )
+                            mapView.setTileProvider(provider)
+                            mapView.setUseDataConnection(false)
+                            lastLoadedOfflinePath = mapFile.absolutePath
+                        }.onFailure { err ->
+                            onStatus("Invalid .mbtiles file: ${err.message}")
+                        }
+                    }
+
+                    // Keep the first overlay (MapEventsOverlay), refresh markers & route polyline
+                    val tapOverlay = mapView.overlays.firstOrNull { it is MapEventsOverlay }
+                    mapView.overlays.clear()
+                    if (tapOverlay != null) mapView.overlays.add(tapOverlay)
+
+                    if (waypoints.size >= 2) {
+                        val route = Polyline().apply {
+                            setPoints(waypoints.map { GeoPoint(it.lat, it.lon) })
+                            outlinePaint.color = AndroidColor.CYAN
+                            outlinePaint.strokeWidth = 6f
+                        }
+                        mapView.overlays.add(route)
+                    }
+
+                    waypoints.forEach { wp ->
+                        val marker = Marker(mapView).apply {
+                            position = GeoPoint(wp.lat, wp.lon)
+                            title = "WP${wp.seq} • ${wp.action} • ${wp.alt_m}m"
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        }
+                        mapView.overlays.add(marker)
+                    }
+
+                    if (telemetry.fc.gps_fix >= 2 && (telemetry.fc.lat != 0.0 || telemetry.fc.lon != 0.0)) {
+                        val plane = Marker(mapView).apply {
+                            position = GeoPoint(telemetry.fc.lat, telemetry.fc.lon)
+                            title = "MC-01 (${fmt(telemetry.fc.baro_alt, 1)}m)"
+                            rotation = (-telemetry.fc.yaw).toFloat()
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                        }
+                        mapView.overlays.add(plane)
+                    }
+                    mapView.invalidate()
+                }
+            )
+
+            SmallFloatingActionButton(
+                onClick = {
+                    val fc = telemetry.fc
+                    if (fc.lat != 0.0 || fc.lon != 0.0) {
+                        mapViewRef?.controller?.animateTo(GeoPoint(fc.lat, fc.lon))
+                    } else {
+                        onStatus("No valid aircraft coordinates yet")
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+            ) {
+                Icon(Icons.Default.MyLocation, contentDescription = "Center on aircraft")
+            }
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                mapViewRef?.onPause()
+                mapViewRef?.onDetach()
+            }
+        }
+
+        // Waypoints & Mission Panel
+        Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = { mbtilesPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Load .mbtiles", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedTextField(
+                        value = cruiseAltText,
+                        onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
+                        label = { Text("Alt (m)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.width(88.dp)
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = mapFileName,
+                        onValueChange = onMapFileNameChange,
+                        label = { Text("Pi Map File") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = demFileName,
+                        onValueChange = onDemFileNameChange,
+                        label = { Text("Pi DEM File") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Tap:", fontSize = 12.sp)
+                    FilterChip(
+                        selected = nextAction == "NAV",
+                        onClick = { nextAction = "NAV" },
+                        label = { Text("NAV", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = nextAction == "STAGE2_HANDOFF",
+                        onClick = { nextAction = "STAGE2_HANDOFF" },
+                        label = { Text("S2 HANDOFF", fontSize = 11.sp) }
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Sync waypoints to CoreWing FC", fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    Switch(checked = syncToFc, onCheckedChange = { syncToFc = it })
+                }
+
+                HorizontalDivider()
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(waypoints, key = { "${it.seq}-${it.lat}-${it.lon}" }) { wp ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${wp.action})",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = {
+                                    val filtered = waypoints
+                                        .filterNot { it.seq == wp.seq }
+                                        .mapIndexed { idx, item -> item.copy(seq = idx) }
+                                    onWaypointsChange(filtered)
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "Remove", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { onWaypointsChange(emptyList()) },
+                        enabled = waypoints.isNotEmpty()
+                    ) {
+                        Text("Clear")
+                    }
+                    Button(
+                        onClick = {
+                            val alt = cruiseAltText.toIntOrNull() ?: 80
+                            val payload = MissionPayload(
+                                map_file = mapFileName.trim(),
+                                dem_file = demFileName.trim(),
+                                sync_to_fc = syncToFc,
+                                cruise_alt_m = alt,
+                                waypoints = waypoints
+                            )
+                            apiClient.postMission(payload) { ok, body ->
+                                onStatus(if (ok) "Mission uploaded (${waypoints.size} WPs)" else "Upload error: $body")
+                            }
+                        },
+                        enabled = waypoints.isNotEmpty(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Send Mission")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TestsTab(
+    apiClient: PiApiClient,
+    armed: Boolean,
+    onStatus: (String) -> Unit
+) {
+    var servoChannel by remember { mutableIntStateOf(2) }
+    var servoPwm by remember { mutableFloatStateOf(1500f) }
+    var servoDurationMs by remember { mutableFloatStateOf(1000f) }
+
+    var propRemovedConfirmed by remember { mutableStateOf(false) }
+    var motorThrottlePct by remember { mutableFloatStateOf(10f) }
+    var motorDurationMs by remember { mutableFloatStateOf(1500f) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (armed) {
+            Surface(color = Color(0xFFB71C1C), modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "AIRCRAFT IS ARMED — Pre-flight servo and motor tests are locked.",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Taileron Servo Test Card
+            Card(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("SDS2101 Taileron Test", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(2, 3, 4).forEach { ch ->
+                            FilterChip(
+                                selected = servoChannel == ch,
+                                onClick = { servoChannel = ch },
+                                label = { Text("CH$ch") }
+                            )
+                        }
+                    }
+
+                    Text("PWM: ${servoPwm.roundToInt()} µs", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = servoPwm,
+                        onValueChange = { servoPwm = it },
+                        valueRange = 1000f..2000f,
+                        enabled = !armed
+                    )
+
+                    Text("Duration: ${servoDurationMs.roundToInt()} ms", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = servoDurationMs,
+                        onValueChange = { servoDurationMs = it },
+                        valueRange = 300f..3000f,
+                        enabled = !armed
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                apiClient.testServo(
+                                    channel = servoChannel,
+                                    pwm = servoPwm.roundToInt(),
+                                    durationMs = servoDurationMs.roundToInt()
+                                ) { ok, body ->
+                                    onStatus(if (ok) "CH$servoChannel set to ${servoPwm.roundToInt()} µs" else "Servo error: $body")
+                                }
+                            },
+                            enabled = !armed,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Test Servo")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                servoPwm = 1500f
+                                apiClient.centerServos { ok, body ->
+                                    onStatus(if (ok) "Servos centered (1500 µs)" else "Center error: $body")
+                                }
+                            },
+                            enabled = !armed
+                        ) {
+                            Text("Center")
+                        }
+                    }
+                }
+            }
+
+            // Rear Motor Test Card
+            Card(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Rear Motor Test (Capped ≤ 20%)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = propRemovedConfirmed,
+                            onCheckedChange = { propRemovedConfirmed = it },
+                            enabled = !armed
+                        )
+                        Text(
+                            "Propeller removed & tail secured",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFFB74D)
+                        )
+                    }
+
+                    Text("Throttle: ${motorThrottlePct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = motorThrottlePct,
+                        onValueChange = { motorThrottlePct = it },
+                        valueRange = 0f..20f,
+                        enabled = !armed
+                    )
+
+                    Text("Duration: ${motorDurationMs.roundToInt()} ms", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = motorDurationMs,
+                        onValueChange = { motorDurationMs = it },
+                        valueRange = 200f..3000f,
+                        enabled = !armed
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                apiClient.testMotor(
+                                    throttlePct = motorThrottlePct.roundToInt(),
+                                    durationMs = motorDurationMs.roundToInt()
+                                ) { ok, body ->
+                                    onStatus(if (ok) "Motor test sent (${motorThrottlePct.roundToInt()}%)" else "Motor error: $body")
+                                }
+                            },
+                            enabled = !armed && propRemovedConfirmed,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Run Motor")
+                        }
+                        Button(
+                            onClick = {
+                                apiClient.stopTests { ok, body ->
+                                    onStatus(if (ok) "Emergency stop sent" else "Stop error: $body")
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                        ) {
+                            Text("STOP")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisionStage2Tab(
+    apiClient: PiApiClient,
+    mainHandler: Handler,
+    telemetry: TelemetryPacket,
+    isTabVisible: Boolean,
+    onStatus: (String) -> Unit
+) {
+    val context = LocalContext.current
+
+    var selectedCam by remember { mutableStateOf("down") }
+    var overlayEnabled by remember { mutableStateOf(true) }
+    var streamEnabled by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var loadedStreamKey by remember { mutableStateOf("") }
+
+    // Stage 2 Model Upload state
+    var pickedModelFile by remember { mutableStateOf<File?>(null) }
+    var pickedLabelsFile by remember { mutableStateOf<File?>(null) }
+    var uploadResult by remember { mutableStateOf("No upload yet") }
+
+    // Vision Config state
+    var orbFeatures by remember { mutableStateOf("500") }
+    var minInliers by remember { mutableStateOf("15") }
+    var windowTiles by remember { mutableStateOf("3") }
+    var confThreshold by remember { mutableFloatStateOf(0.45f) }
+    var iouThreshold by remember { mutableFloatStateOf(0.50f) }
+    var handoffRadius by remember { mutableStateOf("150") }
+    var targetClassesText by remember { mutableStateOf("0, 2") }
+    var lostTargetAction by remember { mutableStateOf("RESUME_STAGE1") }
+
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            onStatus("Copying Stage 2 model...")
+            copyUriToAppFileAsync(context, uri, "models", mainHandler) { file, err ->
+                if (file != null) {
+                    pickedModelFile = file
+                    onStatus("Selected model: ${file.name}")
+                } else {
+                    onStatus("Model pick failed: $err")
+                }
+            }
+        }
+    }
+
+    val labelsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            copyUriToAppFileAsync(context, uri, "models", mainHandler) { file, err ->
+                if (file != null) {
+                    pickedLabelsFile = file
+                    onStatus("Selected labels: ${file.name}")
+                } else {
+                    onStatus("Labels pick failed: $err")
+                }
+            }
+        }
+    }
+
+    val activeStreamUrl = if (isTabVisible && streamEnabled && !telemetry.fc.armed) {
+        apiClient.videoFeedUrl(selectedCam, overlayEnabled)
+    } else {
+        null
+    }
+
+    Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Left: Live MJPEG Camera Preview
+        Card(modifier = Modifier.weight(1.1f).fillMaxHeight()) {
+            Column(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedCam == "down",
+                        onClick = { selectedCam = "down" },
+                        label = { Text("Down (S1)") }
+                    )
+                    FilterChip(
+                        selected = selectedCam == "front",
+                        onClick = { selectedCam = "front" },
+                        label = { Text("Front (S2)") }
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text("Overlay", fontSize = 11.sp)
+                    Switch(checked = overlayEnabled, onCheckedChange = { overlayEnabled = it })
+                    Text("Live", fontSize = 11.sp)
+                    Switch(
+                        checked = streamEnabled && !telemetry.fc.armed,
+                        onCheckedChange = { streamEnabled = it },
+                        enabled = !telemetry.fc.armed
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = false
+                                settings.loadWithOverviewMode = true
+                                settings.useWideViewPort = true
+                                setBackgroundColor(AndroidColor.BLACK)
+                                webViewRef = this
+                            }
+                        },
+                        update = { view ->
+                            val targetKey = activeStreamUrl ?: "BLANK"
+                            if (targetKey != loadedStreamKey) {
+                                loadedStreamKey = targetKey
+                                if (activeStreamUrl == null) {
+                                    view.stopLoading()
+                                    view.loadUrl("about:blank")
+                                } else {
+                                    val html = """
+                                        <html><body style="margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100vh;">
+                                        <img src="$activeStreamUrl" style="max-width:100%;max-height:100%;object-fit:contain;" />
+                                        </body></html>
+                                    """.trimIndent()
+                                    view.loadDataWithBaseURL(apiClient.baseUrl(), html, "text/html", "utf-8", null)
+                                }
+                            }
+                        }
+                    )
+
+                    if (telemetry.fc.armed) {
+                        Text(
+                            "Preview auto-disabled while ARMED",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else if (!streamEnabled) {
+                        Text("Preview paused", color = Color.LightGray)
+                    }
+                }
+            }
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                webViewRef?.stopLoading()
+                webViewRef?.loadUrl("about:blank")
+                webViewRef?.destroy()
+            }
+        }
+
+        // Right: Stage 2 Model Upload + Vision Config
+        Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Stage 2 Model Upload", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(
+                    "Active on Pi: ${telemetry.pi.active_model.ifEmpty { "None" }}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { modelPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Text(pickedModelFile?.name ?: "Pick Model", fontSize = 11.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { labelsPicker.launch(arrayOf("text/*", "*/*")) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Text(pickedLabelsFile?.name ?: "Pick labels.txt", fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+                Button(
+                    onClick = {
+                        val model = pickedModelFile ?: return@Button
+                        onStatus("Uploading & validating ${model.name}...")
+                        apiClient.uploadStage2Model(model, pickedLabelsFile) { ok, body ->
+                            mainHandler.post { uploadResult = body }
+                            onStatus(if (ok) "Model validated & active" else "Validation failed: $body")
+                        }
+                    },
+                    enabled = pickedModelFile != null,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Upload & Dry-Run Model")
+                }
+                Text(uploadResult, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+
+                Text("Stage 1 Params (Down Cam)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = orbFeatures,
+                        onValueChange = { orbFeatures = it.filter(Char::isDigit) },
+                        label = { Text("ORB") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = minInliers,
+                        onValueChange = { minInliers = it.filter(Char::isDigit) },
+                        label = { Text("Inliers") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = windowTiles,
+                        onValueChange = { windowTiles = it.filter(Char::isDigit) },
+                        label = { Text("Tiles") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Text("Stage 2 Params (Front Cam)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("Conf Threshold: ${fmt(confThreshold.toDouble(), 2)}", style = MaterialTheme.typography.bodySmall)
+                Slider(value = confThreshold, onValueChange = { confThreshold = it }, valueRange = 0.1f..0.95f)
+
+                Text("NMS IoU Threshold: ${fmt(iouThreshold.toDouble(), 2)}", style = MaterialTheme.typography.bodySmall)
+                Slider(value = iouThreshold, onValueChange = { iouThreshold = it }, valueRange = 0.1f..0.95f)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = handoffRadius,
+                        onValueChange = { handoffRadius = it.filter(Char::isDigit) },
+                        label = { Text("Handoff (m)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = targetClassesText,
+                        onValueChange = { targetClassesText = it },
+                        label = { Text("Class IDs") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("RESUME_STAGE1", "LOITER", "RTL").forEach { action ->
+                        FilterChip(
+                            selected = lostTargetAction == action,
+                            onClick = { lostTargetAction = action },
+                            label = { Text(action.removePrefix("RESUME_"), fontSize = 10.sp) }
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val classes = targetClassesText
+                            .split(",")
+                            .mapNotNull { it.trim().toIntOrNull() }
+                            .ifEmpty { listOf(0) }
+                        val cfg = VisionConfig(
+                            stage1 = Stage1Config(
+                                orb_features = orbFeatures.toIntOrNull() ?: 500,
+                                min_inliers = minInliers.toIntOrNull() ?: 15,
+                                search_window_tiles = windowTiles.toIntOrNull() ?: 3
+                            ),
+                            stage2 = Stage2Config(
+                                conf_threshold = confThreshold.toDouble(),
+                                iou_threshold = iouThreshold.toDouble(),
+                                target_classes = classes,
+                                handoff_radius_m = handoffRadius.toIntOrNull() ?: 150,
+                                lost_target_action = lostTargetAction
+                            )
+                        )
+                        apiClient.updateVisionConfig(cfg) { ok, body ->
+                            onStatus(if (ok) "Vision config applied" else "Config error: $body")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Apply Vision Config")
+                }
+            }
+        }
+    }
+}
+
+private fun copyUriToAppFileAsync(
+    context: Context,
+    uri: Uri,
+    subfolder: String,
+    mainHandler: Handler,
+    onDone: (File?, String?) -> Unit
+) {
+    Thread {
+        try {
+            val rawName = context.contentResolver
+                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                } ?: "upload_${System.currentTimeMillis()}.bin"
+            val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val dir = File(context.filesDir, subfolder).apply { mkdirs() }
+            val outFile = File(dir, safeName)
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Cannot open selected file")
+            input.use { src ->
+                outFile.outputStream().use { dst -> src.copyTo(dst) }
+            }
+            mainHandler.post { onDone(outFile, null) }
+        } catch (e: Exception) {
+            mainHandler.post { onDone(null, e.message ?: "Copy failed") }
+        }
+    }.start()
+}
+
+private fun fmt(value: Double, decimals: Int): String =
+    String.format(Locale.US, "%.${decimals}f", value)
