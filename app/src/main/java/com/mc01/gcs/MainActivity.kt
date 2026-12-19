@@ -73,7 +73,9 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
 
 private const val PREFS_NAME = "mc01_gcs_prefs"
@@ -93,13 +95,20 @@ private enum class SatelliteProvider(val label: String, val maxZoom: Int) {
     ESRI("Esri Sat (Z17)", 17)
 }
 
+private enum class OfflineRadiusOption(val label: String, val radiusKm: Double) {
+    R1KM("1 km", 1.0),
+    R2KM("2 km", 2.0),
+    R4KM("4 km", 4.0)
+}
+
 private data class MbTilesInfo(
     val minZoom: Int,
     val maxZoom: Int,
     val centerLat: Double,
     val centerLon: Double,
     val tileCount: Int,
-    val format: String
+    val format: String,
+    val bounds: BoundingBox? = null
 )
 
 private val GoogleSatelliteSource: OnlineTileSourceBase = object : OnlineTileSourceBase(
@@ -151,7 +160,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "MC01GCS/0.5 ($packageName)"
+            userAgentValue = "MC01GCS/0.6 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -231,6 +240,7 @@ private fun Mc01GcsApp(
     var demFileName by remember { mutableStateOf(savedDemFile?.name ?: "elevation_z14.mbtiles") }
     var offlineMapFile by remember { mutableStateOf<File?>(savedOfflineFile) }
     var offlineDemFile by remember { mutableStateOf<File?>(savedDemFile) }
+    var mapRevision by remember { mutableIntStateOf(0) }
     var mapLayerMode by remember { mutableStateOf(savedLayerMode) }
     var satProvider by remember { mutableStateOf(savedSatProvider) }
     var lastMapCenter by remember { mutableStateOf(GeoPoint(33.8938, 35.5018)) }
@@ -254,6 +264,7 @@ private fun Mc01GcsApp(
         offlineMapFile = file
         mapFileName = file.name
         mapLayerMode = MapLayerMode.OFFLINE
+        mapRevision += 1
         prefs.edit()
             .putString(KEY_OFFLINE_MAP_PATH, file.absolutePath)
             .putString(KEY_MAP_LAYER, MapLayerMode.OFFLINE.name)
@@ -263,6 +274,7 @@ private fun Mc01GcsApp(
     fun activateDemFile(file: File) {
         offlineDemFile = file
         demFileName = file.name
+        mapRevision += 1
         prefs.edit()
             .putString(KEY_OFFLINE_DEM_PATH, file.absolutePath)
             .apply()
@@ -292,7 +304,6 @@ private fun Mc01GcsApp(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // High zIndex guarantees top bars never get overlapped by native MapView canvas draws
         TopStatusBar(
             wsConnected = wsConnected,
             telemetry = telemetry,
@@ -332,7 +343,6 @@ private fun Mc01GcsApp(
             }
         }
 
-        // Strict clipToBounds keeps the full-screen MapView locked strictly inside this pane
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -366,6 +376,7 @@ private fun Mc01GcsApp(
                     onDemFileNameChange = { demFileName = it },
                     offlineMapFile = offlineMapFile,
                     offlineDemFile = offlineDemFile,
+                    mapRevision = mapRevision,
                     mapLayerMode = mapLayerMode,
                     satProvider = satProvider,
                     onSelectLayerMode = ::selectLayerMode,
@@ -400,7 +411,9 @@ private fun Mc01GcsApp(
                     mainHandler = mainHandler,
                     telemetry = telemetry,
                     waypoints = waypoints,
+                    offlineMapFile = offlineMapFile,
                     offlineDemFile = offlineDemFile,
+                    mapRevision = mapRevision,
                     onLoadDemoWaypoints = {
                         val c = lastMapCenter
                         waypoints = listOf(
@@ -585,6 +598,7 @@ private fun MapTab(
     onDemFileNameChange: (String) -> Unit,
     offlineMapFile: File?,
     offlineDemFile: File?,
+    mapRevision: Int,
     mapLayerMode: MapLayerMode,
     satProvider: SatelliteProvider,
     onSelectLayerMode: (MapLayerMode) -> Unit,
@@ -601,6 +615,8 @@ private fun MapTab(
     var nextAction by remember { mutableStateOf("NAV") }
     var syncToFc by remember { mutableStateOf(true) }
     var includeDemOnSave by remember { mutableStateOf(true) }
+    var mergeOfflineAreas by remember { mutableStateOf(true) }
+    var saveRadius by remember { mutableStateOf(OfflineRadiusOption.R2KM) }
     var mapViewRef by remember { mutableStateOf<MapView?>(null) }
     var appliedLayerKey by remember { mutableStateOf("") }
     var isSidePanelOpen by remember { mutableStateOf(false) }
@@ -609,6 +625,7 @@ private fun MapTab(
     var isDownloading by remember { mutableStateOf(false) }
     var downloadProgressText by remember { mutableStateOf("") }
     var pendingRecenterToOffline by remember { mutableStateOf(false) }
+    var offlineCoverageBounds by remember { mutableStateOf<BoundingBox?>(null) }
 
     val latestWaypoints by rememberUpdatedState(waypoints)
     val latestCruiseAlt by rememberUpdatedState(cruiseAltText)
@@ -616,12 +633,42 @@ private fun MapTab(
     val latestOnWaypointsChange by rememberUpdatedState(onWaypointsChange)
     val latestDemFile by rememberUpdatedState(offlineDemFile)
 
+    LaunchedEffect(offlineMapFile, mapRevision) {
+        offlineCoverageBounds = offlineMapFile?.let { f ->
+            runCatching { inspectMbTiles(f).bounds }.getOrNull()
+        }
+    }
+
     fun removeWaypointAt(seqToRemove: Int) {
         val updated = latestWaypoints
             .filterNot { it.seq == seqToRemove }
             .mapIndexed { idx, item -> item.copy(seq = idx) }
         latestOnWaypointsChange(updated)
         onStatus("Removed WP$seqToRemove (${updated.size} remaining)")
+    }
+
+    fun computeExpandedBounds(mv: MapView): BoundingBox {
+        val bb = mv.boundingBox
+        val centerLat = mv.mapCenter.latitude
+        val centerLon = mv.mapCenter.longitude
+        val degLat = saveRadius.radiusKm / 111.32
+        val degLon = saveRadius.radiusKm / (111.32 * cos(Math.toRadians(centerLat)).coerceAtLeast(0.15))
+
+        var north = max(bb.latNorth, centerLat + degLat)
+        var south = min(bb.latSouth, centerLat - degLat)
+        var east = max(bb.lonEast, centerLon + degLon)
+        var west = min(bb.lonWest, centerLon - degLon)
+
+        // Automatically include all placed waypoints + 300 m margin
+        val wpMarginLat = 0.30 / 111.32
+        val wpMarginLon = 0.30 / (111.32 * cos(Math.toRadians(centerLat)).coerceAtLeast(0.15))
+        for (wp in latestWaypoints) {
+            north = max(north, wp.lat + wpMarginLat)
+            south = min(south, wp.lat - wpMarginLat)
+            east = max(east, wp.lon + wpMarginLon)
+            west = min(west, wp.lon - wpMarginLon)
+        }
+        return BoundingBox(north, east, south, west)
     }
 
     val mbtilesPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -671,13 +718,15 @@ private fun MapTab(
             onStatus("Map is still loading")
             return
         }
-        val bb = mv.boundingBox
+        val expanded = computeExpandedBounds(mv)
+        val mergeTarget = if (mergeOfflineAreas) offlineDemFile else null
         isDownloading = true
         downloadProgressText = "DEM..."
-        onStatus("Downloading AWS Terrarium DEM (Z12-Z14) for visible area...")
+        onStatus("Downloading AWS Terrarium DEM (${saveRadius.label} radius, Z12-Z14)...")
         downloadTerrariumDemToMbTilesAsync(
             context = context,
-            bounds = bb,
+            bounds = expanded,
+            mergeIntoFile = mergeTarget,
             mainHandler = mainHandler,
             onProgress = { done, total ->
                 downloadProgressText = "DEM $done/$total"
@@ -696,27 +745,28 @@ private fun MapTab(
         )
     }
 
-    fun startOfflineAreaDownload() {
+    fun startOfflineAreaDownload(forceNewFile: Boolean = false) {
         val mv = mapViewRef
         if (mv == null) {
             onStatus("Map is still loading")
             return
         }
-        val bb = mv.boundingBox
-        val curZoom = mv.zoomLevelDouble.roundToInt().coerceIn(12, satProvider.maxZoom)
+        val expanded = computeExpandedBounds(mv)
+        val mergeSatTarget = if (mergeOfflineAreas && !forceNewFile) offlineMapFile else null
+        val mergeDemTarget = if (mergeOfflineAreas && !forceNewFile) offlineDemFile else null
         isDownloading = true
         downloadProgressText = "SAT..."
-        onStatus("Downloading offline ${satProvider.label} map...")
+        onStatus("Saving ${saveRadius.label} radius ${satProvider.label} area...")
 
         downloadSatelliteAreaToMbTilesAsync(
             context = context,
-            bounds = bb,
-            currentZoom = curZoom,
+            bounds = expanded,
             provider = satProvider,
+            mergeIntoFile = mergeSatTarget,
             mainHandler = mainHandler,
             onProgress = { done, total ->
                 downloadProgressText = "SAT $done/$total"
-                onStatus("Saving offline satellite: $done / $total tiles")
+                onStatus("Saving ${saveRadius.label} satellite area: $done / $total tiles")
             },
             onComplete = { satFile, satInfo, satErr ->
                 if (satFile == null || satInfo == null) {
@@ -732,7 +782,7 @@ private fun MapTab(
                 if (!includeDemOnSave) {
                     isDownloading = false
                     downloadProgressText = ""
-                    onStatus("Saved satellite: ${satFile.name} (Z${satInfo.minZoom}-${satInfo.maxZoom}, ${satInfo.tileCount} tiles)")
+                    onStatus("Saved ${saveRadius.label} area: Z${satInfo.minZoom}-${satInfo.maxZoom} (${satInfo.tileCount} tiles total)")
                     return@downloadSatelliteAreaToMbTilesAsync
                 }
 
@@ -740,7 +790,8 @@ private fun MapTab(
                 onStatus("Satellite saved! Downloading matching DEM (Z12-Z14)...")
                 downloadTerrariumDemToMbTilesAsync(
                     context = context,
-                    bounds = bb,
+                    bounds = expanded,
+                    mergeIntoFile = mergeDemTarget,
                     mainHandler = mainHandler,
                     onProgress = { done, total ->
                         downloadProgressText = "DEM $done/$total"
@@ -752,7 +803,7 @@ private fun MapTab(
                         if (demFile != null && demInfo != null) {
                             onOfflineDemLoaded(demFile)
                             onStatus(
-                                "Saved SAT (${satInfo.tileCount} tiles, Z${satInfo.minZoom}-${satInfo.maxZoom}) + DEM (${demInfo.tileCount} tiles)"
+                                "Saved ${saveRadius.label} SAT (Z${satInfo.minZoom}-${satInfo.maxZoom}, ${satInfo.tileCount} tiles) + DEM (${demInfo.tileCount} tiles)"
                             )
                         } else {
                             onStatus("Satellite saved, but DEM failed: ${demErr ?: "error"}")
@@ -802,7 +853,6 @@ private fun MapTab(
                 .fillMaxSize()
                 .clipToBounds(),
             factory = { ctx ->
-                // Native clipped FrameLayout prevents osmdroid pinch-zoom tiles from drawing over top tabs
                 val container = FrameLayout(ctx).apply {
                     clipChildren = true
                     clipToPadding = true
@@ -855,7 +905,7 @@ private fun MapTab(
                 } else {
                     mapLayerMode
                 }
-                val desiredKey = "${effectiveMode.name}:${satProvider.name}:${offlineMapFile?.absolutePath ?: "NONE"}"
+                val desiredKey = "${effectiveMode.name}:${satProvider.name}:${offlineMapFile?.absolutePath ?: "NONE"}:$mapRevision"
                 if (desiredKey != appliedLayerKey) {
                     appliedLayerKey = desiredKey
                     mapView.isTilesScaledToDpi = true
@@ -887,7 +937,7 @@ private fun MapTab(
                                     val info = inspectMbTiles(mapFile)
                                     val ext = if (info.format.equals("png", ignoreCase = true)) ".png" else ".jpg"
                                     val offlineSource = XYTileSource(
-                                        "OfflineMBTiles_${mapFile.name}",
+                                        "OfflineMBTiles_${mapFile.name}_$mapRevision",
                                         info.minZoom,
                                         info.maxZoom,
                                         256,
@@ -924,6 +974,24 @@ private fun MapTab(
                 val tapOverlay = mapView.overlays.firstOrNull { it is MapEventsOverlay }
                 mapView.overlays.clear()
                 if (tapOverlay != null) mapView.overlays.add(tapOverlay)
+
+                // Draw saved offline area footprint box so user always knows coverage bounds
+                offlineCoverageBounds?.let { b ->
+                    val boxLine = Polyline().apply {
+                        setPoints(
+                            listOf(
+                                GeoPoint(b.latNorth, b.lonWest),
+                                GeoPoint(b.latNorth, b.lonEast),
+                                GeoPoint(b.latSouth, b.lonEast),
+                                GeoPoint(b.latSouth, b.lonWest),
+                                GeoPoint(b.latNorth, b.lonWest)
+                            )
+                        )
+                        outlinePaint.color = AndroidColor.argb(170, 255, 213, 79)
+                        outlinePaint.strokeWidth = 3.5f
+                    }
+                    mapView.overlays.add(boxLine)
+                }
 
                 if (waypoints.size >= 2) {
                     val route = Polyline().apply {
@@ -971,7 +1039,7 @@ private fun MapTab(
             }
         }
 
-        // Top-Left Floating Layer Switcher (SAT / STREET / OFFLINE) + Save+DEM
+        // Top-Left Floating Layer Switcher (SAT / STREET / OFFLINE) + Save Radius Area
         Surface(
             color = Color(0xD9121212),
             shape = RoundedCornerShape(10.dp),
@@ -1008,7 +1076,7 @@ private fun MapTab(
                     )
                 }
                 FilledTonalButton(
-                    onClick = { startOfflineAreaDownload() },
+                    onClick = { startOfflineAreaDownload(forceNewFile = false) },
                     enabled = !isDownloading && mapLayerMode != MapLayerMode.OFFLINE,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(26.dp)
@@ -1017,7 +1085,7 @@ private fun MapTab(
                     Spacer(Modifier.width(3.dp))
                     Text(
                         if (isDownloading) downloadProgressText.ifEmpty { "..." }
-                        else if (includeDemOnSave) "Save+DEM" else "Save Area",
+                        else "Save ${saveRadius.label}",
                         fontSize = 10.sp,
                         maxLines = 1
                     )
@@ -1043,7 +1111,7 @@ private fun MapTab(
                         val info = runCatching { inspectMbTiles(offlineMapFile) }.getOrNull()
                         if (info != null) {
                             mapViewRef?.controller?.animateTo(GeoPoint(info.centerLat, info.centerLon))
-                            mapViewRef?.controller?.setZoom(info.minZoom.toDouble())
+                            mapViewRef?.controller?.setZoom(info.minZoom.coerceAtLeast(14).toDouble())
                             onStatus("Centered on offline map (Z${info.minZoom}-${info.maxZoom})")
                         }
                     } else {
@@ -1121,7 +1189,7 @@ private fun MapTab(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .width(325.dp)
+                .width(330.dp)
                 .zIndex(8f)
         ) {
             Surface(
@@ -1136,7 +1204,6 @@ private fun MapTab(
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Drawer Header with Section Tabs + Collapse Button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1166,7 +1233,6 @@ private fun MapTab(
                     HorizontalDivider()
 
                     if (panelSection == 0) {
-                        // Section 0: Waypoints List & Mission Send
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1280,13 +1346,24 @@ private fun MapTab(
                             }
                         }
                     } else {
-                        // Section 1: Satellite Source, DEM, Offline Files, Pi Upload, Altitude
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            Text("Offline Save Radius (around view + WPs)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OfflineRadiusOption.entries.forEach { opt ->
+                                    FilterChip(
+                                        selected = saveRadius == opt,
+                                        onClick = { saveRadius = opt },
+                                        label = { Text(opt.label, fontSize = 11.sp) },
+                                        modifier = Modifier.height(28.dp)
+                                    )
+                                }
+                            }
+
                             Text("Satellite Source", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 SatelliteProvider.entries.forEach { p ->
@@ -1303,30 +1380,42 @@ private fun MapTab(
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Merge adjacent areas into current map", fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                Switch(checked = mergeOfflineAreas, onCheckedChange = { mergeOfflineAreas = it })
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("Auto-download DEM with Save", fontSize = 11.sp, modifier = Modifier.weight(1f))
                                 Switch(checked = includeDemOnSave, onCheckedChange = { includeDemOnSave = it })
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Button(
-                                    onClick = { startOfflineAreaDownload() },
+                                    onClick = { startOfflineAreaDownload(forceNewFile = false) },
                                     enabled = !isDownloading,
                                     modifier = Modifier.weight(1f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Save Sat+DEM", fontSize = 11.sp, maxLines = 1)
+                                    Text(if (mergeOfflineAreas && offlineMapFile != null) "Add Area" else "Save Sat+DEM", fontSize = 11.sp, maxLines = 1)
                                 }
+                                OutlinedButton(
+                                    onClick = { startOfflineAreaDownload(forceNewFile = true) },
+                                    enabled = !isDownloading,
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("New Map File", fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedButton(
                                     onClick = { startDemOnlyDownload() },
                                     enabled = !isDownloading,
                                     modifier = Modifier.weight(1f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Get DEM Only", fontSize = 11.sp, maxLines = 1)
+                                    Text("Get DEM", fontSize = 11.sp, maxLines = 1)
                                 }
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedButton(
                                     onClick = { mbtilesPicker.launch(arrayOf("*/*")) },
                                     modifier = Modifier.weight(1f).height(34.dp),
@@ -1450,6 +1539,13 @@ private fun TestsTab(
     var motorThrottlePct by remember { mutableFloatStateOf(10f) }
     var motorDurationMs by remember { mutableFloatStateOf(1500f) }
 
+    val channelMeta = listOf(
+        Pair(2, "CH2 L-Elev"),
+        Pair(3, "CH3 R-Elev"),
+        Pair(4, "CH4 L-Flap"),
+        Pair(5, "CH5 R-Flap")
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1474,13 +1570,13 @@ private fun TestsTab(
         ) {
             Card(modifier = Modifier.weight(1f)) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Servo Test (4 Channels)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(2, 3, 4, 5).forEach { ch ->
+                    Text("Servo Test (2 Elevons + 2 Future Flaps)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        channelMeta.forEach { (ch, label) ->
                             FilterChip(
                                 selected = servoChannel == ch,
                                 onClick = { servoChannel = ch },
-                                label = { Text("CH$ch", fontSize = 11.sp) },
+                                label = { Text(label, fontSize = 10.sp, maxLines = 1) },
                                 modifier = Modifier.height(30.dp)
                             )
                         }
@@ -1900,7 +1996,7 @@ private fun inspectMbTiles(file: File): MbTilesInfo {
     val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
     return db.use {
         var tileCount = 0
-        var minZoom = 15
+        var minZoom = 14
         var maxZoom = 18
         it.rawQuery("SELECT COUNT(*), MIN(zoom_level), MAX(zoom_level) FROM tiles", null).use { c ->
             if (c.moveToFirst()) {
@@ -1925,20 +2021,20 @@ private fun inspectMbTiles(file: File): MbTilesInfo {
         val format = meta["format"] ?: "jpg"
         var centerLat: Double? = null
         var centerLon: Double? = null
+        var parsedBounds: BoundingBox? = null
+
+        meta["bounds"]?.split(",")?.mapNotNull { s -> s.trim().toDoubleOrNull() }?.let { b ->
+            if (b.size == 4) {
+                parsedBounds = BoundingBox(b[3], b[2], b[1], b[0])
+                centerLon = (b[0] + b[2]) / 2.0
+                centerLat = (b[1] + b[3]) / 2.0
+            }
+        }
 
         meta["center"]?.split(",")?.mapNotNull { s -> s.trim().toDoubleOrNull() }?.let { parts ->
             if (parts.size >= 2) {
                 centerLon = parts[0]
                 centerLat = parts[1]
-            }
-        }
-
-        if (centerLat == null || centerLon == null) {
-            meta["bounds"]?.split(",")?.mapNotNull { s -> s.trim().toDoubleOrNull() }?.let { b ->
-                if (b.size == 4) {
-                    centerLon = (b[0] + b[2]) / 2.0
-                    centerLat = (b[1] + b[3]) / 2.0
-                }
             }
         }
 
@@ -1964,7 +2060,8 @@ private fun inspectMbTiles(file: File): MbTilesInfo {
             centerLat = centerLat ?: 33.8938,
             centerLon = centerLon ?: 35.5018,
             tileCount = tileCount,
-            format = format
+            format = format,
+            bounds = parsedBounds
         )
     }
 }
@@ -1980,11 +2077,8 @@ internal fun queryTerrariumElevationMeters(demFile: File, lat: Double, lon: Doub
         }
         if (z < 0) return@use null
 
-        val n = (1 shl z).toDouble()
-        val xFloat = (lon + 180.0) / 360.0 * n
-        val clampedLat = lat.coerceIn(-85.0511, 85.0511)
-        val rad = Math.toRadians(clampedLat)
-        val yFloat = (1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * n
+        val xFloat = lonToTileXFloat(lon, z)
+        val yFloat = latToTileYFloat(lat, z)
 
         val tileX = floor(xFloat).toInt().coerceIn(0, (1 shl z) - 1)
         val tileYxyz = floor(yFloat).toInt().coerceIn(0, (1 shl z) - 1)
@@ -2018,17 +2112,26 @@ internal fun queryTerrariumElevationMeters(demFile: File, lat: Double, lon: Doub
     }
 }
 
+internal fun lonToTileXFloat(lon: Double, zoom: Int): Double {
+    val n = (1 shl zoom).toDouble()
+    return (lon + 180.0) / 360.0 * n
+}
+
+internal fun latToTileYFloat(lat: Double, zoom: Int): Double {
+    val clamped = lat.coerceIn(-85.0511, 85.0511)
+    val rad = Math.toRadians(clamped)
+    val n = (1 shl zoom).toDouble()
+    return (1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * n
+}
+
 private fun lonToTileX(lon: Double, zoom: Int): Int {
     val n = 1 shl zoom
-    return floor((lon + 180.0) / 360.0 * n).toInt().coerceIn(0, n - 1)
+    return floor(lonToTileXFloat(lon, zoom)).toInt().coerceIn(0, n - 1)
 }
 
 private fun latToTileY(lat: Double, zoom: Int): Int {
-    val clamped = lat.coerceIn(-85.0511, 85.0511)
-    val rad = Math.toRadians(clamped)
     val n = 1 shl zoom
-    val y = (1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * n
-    return floor(y).toInt().coerceIn(0, n - 1)
+    return floor(latToTileYFloat(lat, zoom)).toInt().coerceIn(0, n - 1)
 }
 
 private fun buildTileListForBounds(bounds: BoundingBox, zMin: Int, zMax: Int): List<Triple<Int, Int, Int>> {
@@ -2051,36 +2154,64 @@ private fun buildTileListForBounds(bounds: BoundingBox, zMin: Int, zMax: Int): L
     return list
 }
 
+private fun upsertMetadata(sqlite: SQLiteDatabase, entries: Map<String, String>) {
+    entries.forEach { (k, v) ->
+        sqlite.delete("metadata", "name = ?", arrayOf(k))
+        val cv = ContentValues().apply {
+            put("name", k)
+            put("value", v)
+        }
+        sqlite.insert("metadata", null, cv)
+    }
+}
+
+private fun computeUnionBounds(existing: BoundingBox?, added: BoundingBox): BoundingBox {
+    if (existing == null) return added
+    return BoundingBox(
+        max(existing.latNorth, added.latNorth),
+        max(existing.lonEast, added.lonEast),
+        min(existing.latSouth, added.latSouth),
+        min(existing.lonWest, added.lonWest)
+    )
+}
+
 private fun downloadSatelliteAreaToMbTilesAsync(
     context: Context,
     bounds: BoundingBox,
-    currentZoom: Int,
     provider: SatelliteProvider,
+    mergeIntoFile: File?,
     mainHandler: Handler,
     onProgress: (Int, Int) -> Unit,
     onComplete: (File?, MbTilesInfo?, String?) -> Unit
 ) {
     Thread {
-        var outFile: File? = null
+        var createdNewFile: File? = null
+        val pool = Executors.newFixedThreadPool(4)
         try {
-            val maxAllowedZ = if (provider == SatelliteProvider.GOOGLE) 19 else 17
-            val minZ = (currentZoom - 1).coerceIn(12, maxAllowedZ)
-            var maxZ = (currentZoom + 1).coerceIn(minZ, maxAllowedZ)
-
+            val minZ = 13
+            var maxZ = if (provider == SatelliteProvider.GOOGLE) 18 else 17
             var tilesToFetch = buildTileListForBounds(bounds, minZ, maxZ)
-            while (tilesToFetch.size > 600 && maxZ > minZ) {
+            while (tilesToFetch.size > 1400 && maxZ > 15) {
                 maxZ -= 1
                 tilesToFetch = buildTileListForBounds(bounds, minZ, maxZ)
             }
-            if (tilesToFetch.size > 600) {
-                throw IllegalStateException("Area too wide (${tilesToFetch.size} tiles). Zoom in closer and try again.")
+            if (tilesToFetch.size > 1400) {
+                throw IllegalStateException("Selected area is very large (${tilesToFetch.size} tiles). Pick a smaller radius (1 km or 2 km).")
             }
 
             val dir = File(context.filesDir, "maps").apply { mkdirs() }
-            val tag = if (provider == SatelliteProvider.GOOGLE) "gsat" else "esri"
-            val file = File(dir, "${tag}_z${minZ}_${maxZ}_${System.currentTimeMillis() / 1000}.mbtiles")
-            outFile = file
-            if (file.exists()) file.delete()
+            val merging = mergeIntoFile != null && mergeIntoFile.exists()
+            val file = if (merging) {
+                mergeIntoFile!!
+            } else {
+                val tag = if (provider == SatelliteProvider.GOOGLE) "gsat" else "esri"
+                File(dir, "${tag}_z${minZ}_${maxZ}_${System.currentTimeMillis() / 1000}.mbtiles").also {
+                    createdNewFile = it
+                    if (it.exists()) it.delete()
+                }
+            }
+
+            val prevInfo = if (merging) runCatching { inspectMbTiles(file) }.getOrNull() else null
 
             val http = OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
@@ -2088,78 +2219,93 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                 .build()
 
             val db = SQLiteDatabase.openOrCreateDatabase(file, null)
-            var savedCount = 0
+            val savedCount = AtomicInteger(0)
+            val doneCount = AtomicInteger(0)
+            val total = tilesToFetch.size
+            val dbLock = Any()
+
             db.use { sqlite ->
-                sqlite.execSQL("CREATE TABLE metadata (name TEXT, value TEXT)")
-                sqlite.execSQL("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
-                sqlite.execSQL("CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row)")
+                sqlite.execSQL("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
+                sqlite.execSQL("CREATE TABLE IF NOT EXISTS tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+                sqlite.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles (zoom_level, tile_column, tile_row)")
 
-                val centerLat = (bounds.latNorth + bounds.latSouth) / 2.0
-                val centerLon = (bounds.lonWest + bounds.lonEast) / 2.0
-                val metaEntries = mapOf(
-                    "name" to file.nameWithoutExtension,
-                    "type" to "baselayer",
-                    "version" to "1.1",
-                    "format" to "jpg",
-                    "bounds" to "${bounds.lonWest},${bounds.latSouth},${bounds.lonEast},${bounds.latNorth}",
-                    "center" to "$centerLon,$centerLat,$currentZoom",
-                    "minzoom" to minZ.toString(),
-                    "maxzoom" to maxZ.toString()
+                val futures = tilesToFetch.mapIndexed { idx, (z, x, yXyz) ->
+                    pool.submit {
+                        val url = if (provider == SatelliteProvider.GOOGLE) {
+                            "https://mt${idx % 4}.google.com/vt/lyrs=s&x=$x&y=$yXyz&z=$z"
+                        } else {
+                            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$yXyz/$x"
+                        }
+                        val req = Request.Builder()
+                            .url(url)
+                            .header("User-Agent", "MC01GCS/0.6")
+                            .build()
+                        val bytes = runCatching {
+                            http.newCall(req).execute().use { resp ->
+                                if (resp.isSuccessful) resp.body?.bytes() else null
+                            }
+                        }.getOrNull()
+
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            val yTms = (1 shl z) - 1 - yXyz
+                            val cv = ContentValues().apply {
+                                put("zoom_level", z)
+                                put("tile_column", x)
+                                put("tile_row", yTms)
+                                put("tile_data", bytes)
+                            }
+                            synchronized(dbLock) {
+                                sqlite.insertWithOnConflict("tiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                            }
+                            savedCount.incrementAndGet()
+                        }
+
+                        val doneNow = doneCount.incrementAndGet()
+                        if (doneNow % 12 == 0 || doneNow == total) {
+                            mainHandler.post { onProgress(doneNow, total) }
+                        }
+                    }
+                }
+                futures.forEach { it.get() }
+
+                val finalBounds = computeUnionBounds(prevInfo?.bounds, bounds)
+                val centerLat = (finalBounds.latNorth + finalBounds.latSouth) / 2.0
+                val centerLon = (finalBounds.lonWest + finalBounds.lonEast) / 2.0
+                var actualMinZ = minZ
+                var actualMaxZ = maxZ
+                sqlite.rawQuery("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles", null).use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) {
+                        actualMinZ = c.getInt(0)
+                        actualMaxZ = c.getInt(1)
+                    }
+                }
+                upsertMetadata(
+                    sqlite,
+                    mapOf(
+                        "name" to file.nameWithoutExtension,
+                        "type" to "baselayer",
+                        "version" to "1.1",
+                        "format" to "jpg",
+                        "bounds" to "${finalBounds.lonWest},${finalBounds.latSouth},${finalBounds.lonEast},${finalBounds.latNorth}",
+                        "center" to "$centerLon,$centerLat,${min(actualMaxZ, 16)}",
+                        "minzoom" to actualMinZ.toString(),
+                        "maxzoom" to actualMaxZ.toString()
+                    )
                 )
-                metaEntries.forEach { (k, v) ->
-                    val cv = ContentValues().apply {
-                        put("name", k)
-                        put("value", v)
-                    }
-                    sqlite.insert("metadata", null, cv)
-                }
-
-                val total = tilesToFetch.size
-                tilesToFetch.forEachIndexed { idx, (z, x, yXyz) ->
-                    val url = if (provider == SatelliteProvider.GOOGLE) {
-                        "https://mt${idx % 4}.google.com/vt/lyrs=s&x=$x&y=$yXyz&z=$z"
-                    } else {
-                        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$yXyz/$x"
-                    }
-                    val req = Request.Builder()
-                        .url(url)
-                        .header("User-Agent", "MC01GCS/0.5")
-                        .build()
-                    val bytes = runCatching {
-                        http.newCall(req).execute().use { resp ->
-                            if (resp.isSuccessful) resp.body?.bytes() else null
-                        }
-                    }.getOrNull()
-
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        val yTms = (1 shl z) - 1 - yXyz
-                        val cv = ContentValues().apply {
-                            put("zoom_level", z)
-                            put("tile_column", x)
-                            put("tile_row", yTms)
-                            put("tile_data", bytes)
-                        }
-                        sqlite.insertWithOnConflict("tiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                        savedCount += 1
-                    }
-
-                    if ((idx + 1) % 10 == 0 || idx + 1 == total) {
-                        val doneNow = idx + 1
-                        mainHandler.post { onProgress(doneNow, total) }
-                    }
-                }
             }
 
-            if (savedCount == 0) {
-                file.delete()
+            if (savedCount.get() == 0 && !merging) {
+                createdNewFile?.delete()
                 throw IllegalStateException("No satellite tiles downloaded. Check internet connection first.")
             }
 
             val info = inspectMbTiles(file)
             mainHandler.post { onComplete(file, info, null) }
         } catch (e: Exception) {
-            outFile?.delete()
+            createdNewFile?.delete()
             mainHandler.post { onComplete(null, null, e.message ?: "Download failed") }
+        } finally {
+            pool.shutdownNow()
         }
     }.start()
 }
@@ -2167,28 +2313,38 @@ private fun downloadSatelliteAreaToMbTilesAsync(
 private fun downloadTerrariumDemToMbTilesAsync(
     context: Context,
     bounds: BoundingBox,
+    mergeIntoFile: File?,
     mainHandler: Handler,
     onProgress: (Int, Int) -> Unit,
     onComplete: (File?, MbTilesInfo?, String?) -> Unit
 ) {
     Thread {
-        var outFile: File? = null
+        var createdNewFile: File? = null
+        val pool = Executors.newFixedThreadPool(4)
         try {
             val minZ = 12
             var maxZ = 14
             var tilesToFetch = buildTileListForBounds(bounds, minZ, maxZ)
-            while (tilesToFetch.size > 200 && maxZ > minZ) {
+            while (tilesToFetch.size > 250 && maxZ > minZ) {
                 maxZ -= 1
                 tilesToFetch = buildTileListForBounds(bounds, minZ, maxZ)
             }
-            if (tilesToFetch.size > 200) {
-                throw IllegalStateException("DEM area too wide (${tilesToFetch.size} tiles). Zoom in closer.")
+            if (tilesToFetch.size > 250) {
+                throw IllegalStateException("DEM area too wide (${tilesToFetch.size} tiles). Pick a smaller radius.")
             }
 
             val dir = File(context.filesDir, "dems").apply { mkdirs() }
-            val file = File(dir, "dem_terrarium_z${minZ}_${maxZ}_${System.currentTimeMillis() / 1000}.mbtiles")
-            outFile = file
-            if (file.exists()) file.delete()
+            val merging = mergeIntoFile != null && mergeIntoFile.exists()
+            val file = if (merging) {
+                mergeIntoFile!!
+            } else {
+                File(dir, "dem_terrarium_z${minZ}_${maxZ}_${System.currentTimeMillis() / 1000}.mbtiles").also {
+                    createdNewFile = it
+                    if (it.exists()) it.delete()
+                }
+            }
+
+            val prevInfo = if (merging) runCatching { inspectMbTiles(file) }.getOrNull() else null
 
             val http = OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
@@ -2196,75 +2352,82 @@ private fun downloadTerrariumDemToMbTilesAsync(
                 .build()
 
             val db = SQLiteDatabase.openOrCreateDatabase(file, null)
-            var savedCount = 0
+            val savedCount = AtomicInteger(0)
+            val doneCount = AtomicInteger(0)
+            val total = tilesToFetch.size
+            val dbLock = Any()
+
             db.use { sqlite ->
-                sqlite.execSQL("CREATE TABLE metadata (name TEXT, value TEXT)")
-                sqlite.execSQL("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
-                sqlite.execSQL("CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row)")
+                sqlite.execSQL("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
+                sqlite.execSQL("CREATE TABLE IF NOT EXISTS tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+                sqlite.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles (zoom_level, tile_column, tile_row)")
 
-                val centerLat = (bounds.latNorth + bounds.latSouth) / 2.0
-                val centerLon = (bounds.lonWest + bounds.lonEast) / 2.0
-                val metaEntries = mapOf(
-                    "name" to file.nameWithoutExtension,
-                    "type" to "baselayer",
-                    "version" to "1.1",
-                    "format" to "png",
-                    "encoding" to "terrarium",
-                    "bounds" to "${bounds.lonWest},${bounds.latSouth},${bounds.lonEast},${bounds.latNorth}",
-                    "center" to "$centerLon,$centerLat,$maxZ",
-                    "minzoom" to minZ.toString(),
-                    "maxzoom" to maxZ.toString()
+                val futures = tilesToFetch.map { (z, x, yXyz) ->
+                    pool.submit {
+                        val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
+                        val req = Request.Builder()
+                            .url(url)
+                            .header("User-Agent", "MC01GCS/0.6")
+                            .build()
+                        val bytes = runCatching {
+                            http.newCall(req).execute().use { resp ->
+                                if (resp.isSuccessful) resp.body?.bytes() else null
+                            }
+                        }.getOrNull()
+
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            val yTms = (1 shl z) - 1 - yXyz
+                            val cv = ContentValues().apply {
+                                put("zoom_level", z)
+                                put("tile_column", x)
+                                put("tile_row", yTms)
+                                put("tile_data", bytes)
+                            }
+                            synchronized(dbLock) {
+                                sqlite.insertWithOnConflict("tiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                            }
+                            savedCount.incrementAndGet()
+                        }
+
+                        val doneNow = doneCount.incrementAndGet()
+                        if (doneNow % 5 == 0 || doneNow == total) {
+                            mainHandler.post { onProgress(doneNow, total) }
+                        }
+                    }
+                }
+                futures.forEach { it.get() }
+
+                val finalBounds = computeUnionBounds(prevInfo?.bounds, bounds)
+                val centerLat = (finalBounds.latNorth + finalBounds.latSouth) / 2.0
+                val centerLon = (finalBounds.lonWest + finalBounds.lonEast) / 2.0
+                upsertMetadata(
+                    sqlite,
+                    mapOf(
+                        "name" to file.nameWithoutExtension,
+                        "type" to "baselayer",
+                        "version" to "1.1",
+                        "format" to "png",
+                        "encoding" to "terrarium",
+                        "bounds" to "${finalBounds.lonWest},${finalBounds.latSouth},${finalBounds.lonEast},${finalBounds.latNorth}",
+                        "center" to "$centerLon,$centerLat,$maxZ",
+                        "minzoom" to minZ.toString(),
+                        "maxzoom" to maxZ.toString()
+                    )
                 )
-                metaEntries.forEach { (k, v) ->
-                    val cv = ContentValues().apply {
-                        put("name", k)
-                        put("value", v)
-                    }
-                    sqlite.insert("metadata", null, cv)
-                }
-
-                val total = tilesToFetch.size
-                tilesToFetch.forEachIndexed { idx, (z, x, yXyz) ->
-                    val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
-                    val req = Request.Builder()
-                        .url(url)
-                        .header("User-Agent", "MC01GCS/0.5")
-                        .build()
-                    val bytes = runCatching {
-                        http.newCall(req).execute().use { resp ->
-                            if (resp.isSuccessful) resp.body?.bytes() else null
-                        }
-                    }.getOrNull()
-
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        val yTms = (1 shl z) - 1 - yXyz
-                        val cv = ContentValues().apply {
-                            put("zoom_level", z)
-                            put("tile_column", x)
-                            put("tile_row", yTms)
-                            put("tile_data", bytes)
-                        }
-                        sqlite.insertWithOnConflict("tiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                        savedCount += 1
-                    }
-
-                    if ((idx + 1) % 5 == 0 || idx + 1 == total) {
-                        val doneNow = idx + 1
-                        mainHandler.post { onProgress(doneNow, total) }
-                    }
-                }
             }
 
-            if (savedCount == 0) {
-                file.delete()
+            if (savedCount.get() == 0 && !merging) {
+                createdNewFile?.delete()
                 throw IllegalStateException("No DEM tiles downloaded. Check internet connection first.")
             }
 
             val info = inspectMbTiles(file)
             mainHandler.post { onComplete(file, info, null) }
         } catch (e: Exception) {
-            outFile?.delete()
+            createdNewFile?.delete()
             mainHandler.post { onComplete(null, null, e.message ?: "DEM download failed") }
+        } finally {
+            pool.shutdownNow()
         }
     }.start()
 }
