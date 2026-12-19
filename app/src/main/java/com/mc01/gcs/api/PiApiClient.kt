@@ -77,6 +77,11 @@ class PiApiClient(private var host: String = "192.168.4.1:8000") {
         postJson("/test/servo", mapOf("channel" to channel, "pwm" to pwm, "duration_ms" to durationMs), onResult)
     }
 
+    fun sendSimServos(channels: Map<Int, Int>, durationMs: Int = 400, onResult: (Boolean, String) -> Unit) {
+        val stringKeyed = channels.mapKeys { it.key.toString() }
+        postJson("/test/servos", mapOf("channels" to stringKeyed, "duration_ms" to durationMs), onResult)
+    }
+
     fun centerServos(onResult: (Boolean, String) -> Unit) {
         postJson("/test/servo/center", emptyMap<String, Any>(), onResult)
     }

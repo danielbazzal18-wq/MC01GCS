@@ -16,11 +16,18 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.ViewGroup
 import android.webkit.WebView
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +44,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import com.mc01.gcs.api.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -142,7 +151,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "MC01GCS/0.4 ($packageName)"
+            userAgentValue = "MC01GCS/0.5 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -170,7 +179,8 @@ private enum class GcsTab(val label: String) {
     HUD("HUD"),
     MAP("Map"),
     TESTS("Tests"),
-    VISION("Vision / S2")
+    VISION("Vision / S2"),
+    SIM3D("3D Sim")
 }
 
 @Composable
@@ -282,6 +292,7 @@ private fun Mc01GcsApp(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // High zIndex guarantees top bars never get overlapped by native MapView canvas draws
         TopStatusBar(
             wsConnected = wsConnected,
             telemetry = telemetry,
@@ -289,38 +300,45 @@ private fun Mc01GcsApp(
                 apiClient.stopTests { ok, body ->
                     postStatus(if (ok) "All tests stopped" else "Stop failed: $body")
                 }
-            }
+            },
+            modifier = Modifier.zIndex(20f)
         )
 
-        TabRow(selectedTabIndex = selectedTab.ordinal) {
+        TabRow(
+            selectedTabIndex = selectedTab.ordinal,
+            modifier = Modifier.zIndex(20f)
+        ) {
             GcsTab.entries.forEach { tab ->
                 val icon = when (tab) {
                     GcsTab.HUD -> Icons.Default.Dashboard
                     GcsTab.MAP -> Icons.Default.Map
                     GcsTab.TESTS -> Icons.Default.Build
                     GcsTab.VISION -> Icons.Default.Videocam
+                    GcsTab.SIM3D -> Icons.Default.Flight
                 }
                 Tab(
                     selected = selectedTab == tab,
                     onClick = { selectedTab = tab },
-                    modifier = Modifier.height(38.dp)
+                    modifier = Modifier.height(36.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(icon, contentDescription = tab.label, modifier = Modifier.size(16.dp))
-                        Text(tab.label, fontSize = 13.sp, maxLines = 1)
+                        Icon(icon, contentDescription = tab.label, modifier = Modifier.size(15.dp))
+                        Text(tab.label, fontSize = 12.sp, maxLines = 1)
                     }
                 }
             }
         }
 
+        // Strict clipToBounds keeps the full-screen MapView locked strictly inside this pane
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(6.dp)
+                .clipToBounds()
+                .padding(if (selectedTab == GcsTab.MAP) 0.dp else 6.dp)
         ) {
             when (selectedTab) {
                 GcsTab.HUD -> HudTab(
@@ -376,12 +394,31 @@ private fun Mc01GcsApp(
                     isTabVisible = true,
                     onStatus = ::postStatus
                 )
+
+                GcsTab.SIM3D -> Sim3DTab(
+                    apiClient = apiClient,
+                    mainHandler = mainHandler,
+                    telemetry = telemetry,
+                    waypoints = waypoints,
+                    offlineDemFile = offlineDemFile,
+                    onLoadDemoWaypoints = {
+                        val c = lastMapCenter
+                        waypoints = listOf(
+                            Waypoint(0, c.latitude, c.longitude, 75, "NAV"),
+                            Waypoint(1, c.latitude + 0.0022, c.longitude + 0.0014, 95, "NAV"),
+                            Waypoint(2, c.latitude + 0.0020, c.longitude + 0.0042, 85, "STAGE2_HANDOFF"),
+                            Waypoint(3, c.latitude - 0.0005, c.longitude + 0.0028, 70, "NAV")
+                        )
+                        postStatus("Loaded 4-point demo route for 3D Sim")
+                    },
+                    onStatus = ::postStatus
+                )
             }
         }
 
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().zIndex(20f)
         ) {
             Text(
                 text = statusMessage,
@@ -397,11 +434,12 @@ private fun Mc01GcsApp(
 private fun TopStatusBar(
     wsConnected: Boolean,
     telemetry: TelemetryPacket,
-    onStopAll: () -> Unit
+    onStopAll: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val fc = telemetry.fc
     val pi = telemetry.pi
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -565,7 +603,8 @@ private fun MapTab(
     var includeDemOnSave by remember { mutableStateOf(true) }
     var mapViewRef by remember { mutableStateOf<MapView?>(null) }
     var appliedLayerKey by remember { mutableStateOf("") }
-    var showMapSettings by remember { mutableStateOf(false) }
+    var isSidePanelOpen by remember { mutableStateOf(false) }
+    var panelSection by remember { mutableIntStateOf(0) } // 0 = Waypoints, 1 = Settings/DEM
     var waypointPendingDelete by remember { mutableStateOf<Waypoint?>(null) }
     var isDownloading by remember { mutableStateOf(false) }
     var downloadProgressText by remember { mutableStateOf("") }
@@ -752,374 +791,249 @@ private fun MapTab(
         )
     }
 
-    if (showMapSettings) {
-        AlertDialog(
-            onDismissRequest = { showMapSettings = false },
-            title = { Text("Offline Map, DEM & Pi Upload") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Satellite Source", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SatelliteProvider.entries.forEach { p ->
-                            FilterChip(
-                                selected = satProvider == p,
-                                onClick = {
-                                    onSelectSatProvider(p)
-                                    onStatus("Satellite provider: ${p.label}")
-                                },
-                                label = { Text(p.label, fontSize = 11.sp) }
-                            )
-                        }
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Auto-download DEM with Save Area", fontSize = 12.sp, modifier = Modifier.weight(1f))
-                        Switch(checked = includeDemOnSave, onCheckedChange = { includeDemOnSave = it })
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(
-                            onClick = {
-                                showMapSettings = false
-                                startOfflineAreaDownload()
-                            },
-                            enabled = !isDownloading,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text("Save Sat + DEM", fontSize = 11.sp, maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                showMapSettings = false
-                                startDemOnlyDownload()
-                            },
-                            enabled = !isDownloading,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text("Get DEM Only", fontSize = 11.sp, maxLines = 1)
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(
-                            onClick = { mbtilesPicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text("Import Sat", fontSize = 11.sp, maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = { demPicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text("Import DEM", fontSize = 11.sp, maxLines = 1)
-                        }
-                    }
-
-                    HorizontalDivider()
-                    Text("Transfer Saved Files", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(
-                            onClick = {
-                                val f = offlineMapFile ?: return@Button
-                                onStatus("Uploading ${f.name} to Orange Pi...")
-                                apiClient.uploadMapFile(f, "satellite") { ok, body ->
-                                    onStatus(if (ok) "Map uploaded to Pi: ${f.name}" else "Map upload failed: $body")
-                                }
-                            },
-                            enabled = offlineMapFile != null,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text("Upload Sat → Pi", fontSize = 11.sp, maxLines = 1)
-                        }
-                        Button(
-                            onClick = {
-                                val f = offlineDemFile ?: return@Button
-                                onStatus("Uploading ${f.name} to Orange Pi...")
-                                apiClient.uploadMapFile(f, "dem") { ok, body ->
-                                    onStatus(if (ok) "DEM uploaded to Pi: ${f.name}" else "DEM upload failed: $body")
-                                }
-                            },
-                            enabled = offlineDemFile != null,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text("Upload DEM → Pi", fontSize = 11.sp, maxLines = 1)
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            val exported = mutableListOf<String>()
-                            offlineMapFile?.let { f ->
-                                if (exportFileToDownloads(context, f)) exported.add(f.name)
-                            }
-                            offlineDemFile?.let { f ->
-                                if (exportFileToDownloads(context, f)) exported.add(f.name)
-                            }
-                            onStatus(
-                                if (exported.isNotEmpty()) "Exported to Download/MC01GCS: ${exported.joinToString()}"
-                                else "Save a Satellite or DEM area first to export"
-                            )
-                        },
-                        enabled = offlineMapFile != null || offlineDemFile != null,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Export Sat & DEM to Phone Downloads", fontSize = 11.sp)
-                    }
-
-                    HorizontalDivider()
-
-                    OutlinedTextField(
-                        value = cruiseAltText,
-                        onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
-                        label = { Text("Default Waypoint Altitude (m AGL)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = mapFileName,
-                        onValueChange = onMapFileNameChange,
-                        label = { Text("Pi Map File (.mbtiles)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = demFileName,
-                        onValueChange = onDemFileNameChange,
-                        label = { Text("Pi DEM File (.mbtiles, Terrarium)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Sync waypoints to CoreWing FC", fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        Switch(checked = syncToFc, onCheckedChange = { syncToFc = it })
-                    }
+    // Full-screen Map container with strict native + Compose clipping and expandable side drawer
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+    ) {
+        AndroidView(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds(),
+            factory = { ctx ->
+                // Native clipped FrameLayout prevents osmdroid pinch-zoom tiles from drawing over top tabs
+                val container = FrameLayout(ctx).apply {
+                    clipChildren = true
+                    clipToPadding = true
+                    clipToOutline = true
                 }
+                val mv = MapView(ctx).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    isTilesScaledToDpi = true
+                    setTileSource(if (satProvider == SatelliteProvider.ESRI) EsriSatelliteSource else GoogleSatelliteSource)
+                    setMultiTouchControls(true)
+                    controller.setZoom(initialZoom)
+                    controller.setCenter(initialCenter)
+                    val tapOverlay = MapEventsOverlay(object : MapEventsReceiver {
+                        override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
+                            if (p != null) {
+                                val alt = latestCruiseAlt.toIntOrNull() ?: 80
+                                val updated = latestWaypoints + Waypoint(
+                                    seq = latestWaypoints.size,
+                                    lat = p.latitude,
+                                    lon = p.longitude,
+                                    alt_m = alt,
+                                    action = latestNextAction
+                                )
+                                latestOnWaypointsChange(updated)
+                                val demElev = latestDemFile?.let { f ->
+                                    runCatching { queryTerrariumElevationMeters(f, p.latitude, p.longitude) }.getOrNull()
+                                }
+                                val elevSuffix = if (demElev != null) " • Ground ${demElev.roundToInt()}m MSL" else ""
+                                onStatus("Added WP${updated.lastIndex} (${fmt(p.latitude, 5)}, ${fmt(p.longitude, 5)})$elevSuffix")
+                            }
+                            return true
+                        }
+
+                        override fun longPressHelper(p: GeoPoint?): Boolean = false
+                    })
+                    overlays.add(tapOverlay)
+                    onResume()
+                }
+                container.addView(mv)
+                mapViewRef = mv
+                container
             },
-            confirmButton = {
-                Button(onClick = { showMapSettings = false }) {
-                    Text("Done")
+            update = { container ->
+                val mapView = (container.getChildAt(0) as? MapView) ?: return@AndroidView
+                val effectiveMode = if (mapLayerMode == MapLayerMode.OFFLINE && offlineMapFile == null) {
+                    MapLayerMode.SATELLITE
+                } else {
+                    mapLayerMode
                 }
+                val desiredKey = "${effectiveMode.name}:${satProvider.name}:${offlineMapFile?.absolutePath ?: "NONE"}"
+                if (desiredKey != appliedLayerKey) {
+                    appliedLayerKey = desiredKey
+                    mapView.isTilesScaledToDpi = true
+                    when (effectiveMode) {
+                        MapLayerMode.SATELLITE -> {
+                            val src = if (satProvider == SatelliteProvider.ESRI) EsriSatelliteSource else GoogleSatelliteSource
+                            mapView.setTileProvider(MapTileProviderBasic(context, src))
+                            mapView.setTileSource(src)
+                            mapView.setUseDataConnection(true)
+                            mapView.minZoomLevel = 2.0
+                            mapView.maxZoomLevel = satProvider.maxZoom.toDouble()
+                            if (mapView.zoomLevelDouble > satProvider.maxZoom) {
+                                mapView.controller.setZoom(satProvider.maxZoom.toDouble())
+                            }
+                        }
+
+                        MapLayerMode.STREET -> {
+                            mapView.setTileProvider(MapTileProviderBasic(context, TileSourceFactory.MAPNIK))
+                            mapView.setTileSource(TileSourceFactory.MAPNIK)
+                            mapView.setUseDataConnection(true)
+                            mapView.minZoomLevel = 2.0
+                            mapView.maxZoomLevel = 19.0
+                        }
+
+                        MapLayerMode.OFFLINE -> {
+                            val mapFile = offlineMapFile
+                            if (mapFile != null) {
+                                runCatching {
+                                    val info = inspectMbTiles(mapFile)
+                                    val ext = if (info.format.equals("png", ignoreCase = true)) ".png" else ".jpg"
+                                    val offlineSource = XYTileSource(
+                                        "OfflineMBTiles_${mapFile.name}",
+                                        info.minZoom,
+                                        info.maxZoom,
+                                        256,
+                                        ext,
+                                        arrayOf("")
+                                    )
+                                    val provider = OfflineTileProvider(
+                                        SimpleRegisterReceiver(context),
+                                        arrayOf(mapFile)
+                                    )
+                                    mapView.setUseDataConnection(false)
+                                    mapView.setTileProvider(provider)
+                                    mapView.setTileSource(offlineSource)
+                                    mapView.minZoomLevel = info.minZoom.toDouble()
+                                    mapView.maxZoomLevel = info.maxZoom.toDouble()
+
+                                    val curZoom = mapView.zoomLevelDouble
+                                    val targetZoom = curZoom.coerceIn(info.minZoom.toDouble(), info.maxZoom.toDouble())
+                                    if (pendingRecenterToOffline || curZoom < info.minZoom || curZoom > info.maxZoom) {
+                                        mapView.controller.setZoom(targetZoom)
+                                    }
+                                    if (pendingRecenterToOffline) {
+                                        mapView.controller.setCenter(GeoPoint(info.centerLat, info.centerLon))
+                                        pendingRecenterToOffline = false
+                                    }
+                                }.onFailure { err ->
+                                    onStatus("Offline .mbtiles error: ${err.message}")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val tapOverlay = mapView.overlays.firstOrNull { it is MapEventsOverlay }
+                mapView.overlays.clear()
+                if (tapOverlay != null) mapView.overlays.add(tapOverlay)
+
+                if (waypoints.size >= 2) {
+                    val route = Polyline().apply {
+                        setPoints(waypoints.map { GeoPoint(it.lat, it.lon) })
+                        outlinePaint.color = AndroidColor.CYAN
+                        outlinePaint.strokeWidth = 6f
+                    }
+                    mapView.overlays.add(route)
+                }
+
+                waypoints.forEach { wp ->
+                    val marker = Marker(mapView).apply {
+                        position = GeoPoint(wp.lat, wp.lon)
+                        title = "WP${wp.seq} • ${wp.action} • ${wp.alt_m}m"
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        setOnMarkerClickListener { _, _ ->
+                            waypointPendingDelete = wp
+                            true
+                        }
+                    }
+                    mapView.overlays.add(marker)
+                }
+
+                if (telemetry.fc.gps_fix >= 2 && (telemetry.fc.lat != 0.0 || telemetry.fc.lon != 0.0)) {
+                    val plane = Marker(mapView).apply {
+                        position = GeoPoint(telemetry.fc.lat, telemetry.fc.lon)
+                        title = "MC-01 (${fmt(telemetry.fc.baro_alt, 1)}m)"
+                        rotation = (-telemetry.fc.yaw).toFloat()
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    }
+                    mapView.overlays.add(plane)
+                }
+                mapView.invalidate()
             }
         )
-    }
 
-    Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Map Panel
-        Box(modifier = Modifier.weight(1.35f).fillMaxHeight()) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    MapView(ctx).apply {
-                        isTilesScaledToDpi = true
-                        setTileSource(if (satProvider == SatelliteProvider.ESRI) EsriSatelliteSource else GoogleSatelliteSource)
-                        setMultiTouchControls(true)
-                        controller.setZoom(initialZoom)
-                        controller.setCenter(initialCenter)
-                        val tapOverlay = MapEventsOverlay(object : MapEventsReceiver {
-                            override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
-                                if (p != null) {
-                                    val alt = latestCruiseAlt.toIntOrNull() ?: 80
-                                    val updated = latestWaypoints + Waypoint(
-                                        seq = latestWaypoints.size,
-                                        lat = p.latitude,
-                                        lon = p.longitude,
-                                        alt_m = alt,
-                                        action = latestNextAction
-                                    )
-                                    latestOnWaypointsChange(updated)
-                                    val demElev = latestDemFile?.let { f ->
-                                        runCatching { queryTerrariumElevationMeters(f, p.latitude, p.longitude) }.getOrNull()
-                                    }
-                                    val elevSuffix = if (demElev != null) " • Ground ${demElev.roundToInt()}m MSL" else ""
-                                    onStatus("Added WP${updated.lastIndex} (${fmt(p.latitude, 5)}, ${fmt(p.longitude, 5)})$elevSuffix")
-                                }
-                                return true
-                            }
-
-                            override fun longPressHelper(p: GeoPoint?): Boolean = false
-                        })
-                        overlays.add(tapOverlay)
-                        onResume()
-                        mapViewRef = this
-                    }
-                },
-                update = { mapView ->
-                    val effectiveMode = if (mapLayerMode == MapLayerMode.OFFLINE && offlineMapFile == null) {
-                        MapLayerMode.SATELLITE
-                    } else {
-                        mapLayerMode
-                    }
-                    val desiredKey = "${effectiveMode.name}:${satProvider.name}:${offlineMapFile?.absolutePath ?: "NONE"}"
-                    if (desiredKey != appliedLayerKey) {
-                        appliedLayerKey = desiredKey
-                        mapView.isTilesScaledToDpi = true
-                        when (effectiveMode) {
-                            MapLayerMode.SATELLITE -> {
-                                val src = if (satProvider == SatelliteProvider.ESRI) EsriSatelliteSource else GoogleSatelliteSource
-                                mapView.setTileProvider(MapTileProviderBasic(context, src))
-                                mapView.setTileSource(src)
-                                mapView.setUseDataConnection(true)
-                                mapView.minZoomLevel = 2.0
-                                mapView.maxZoomLevel = satProvider.maxZoom.toDouble()
-                                if (mapView.zoomLevelDouble > satProvider.maxZoom) {
-                                    mapView.controller.setZoom(satProvider.maxZoom.toDouble())
-                                }
-                            }
-
-                            MapLayerMode.STREET -> {
-                                mapView.setTileProvider(MapTileProviderBasic(context, TileSourceFactory.MAPNIK))
-                                mapView.setTileSource(TileSourceFactory.MAPNIK)
-                                mapView.setUseDataConnection(true)
-                                mapView.minZoomLevel = 2.0
-                                mapView.maxZoomLevel = 19.0
-                            }
-
-                            MapLayerMode.OFFLINE -> {
-                                val mapFile = offlineMapFile
-                                if (mapFile != null) {
-                                    runCatching {
-                                        val info = inspectMbTiles(mapFile)
-                                        val ext = if (info.format.equals("png", ignoreCase = true)) ".png" else ".jpg"
-                                        val offlineSource = XYTileSource(
-                                            "OfflineMBTiles_${mapFile.name}",
-                                            info.minZoom,
-                                            info.maxZoom,
-                                            256,
-                                            ext,
-                                            arrayOf("")
-                                        )
-                                        val provider = OfflineTileProvider(
-                                            SimpleRegisterReceiver(context),
-                                            arrayOf(mapFile)
-                                        )
-                                        mapView.setUseDataConnection(false)
-                                        mapView.setTileProvider(provider)
-                                        mapView.setTileSource(offlineSource)
-                                        mapView.minZoomLevel = info.minZoom.toDouble()
-                                        mapView.maxZoomLevel = info.maxZoom.toDouble()
-
-                                        val curZoom = mapView.zoomLevelDouble
-                                        val targetZoom = curZoom.coerceIn(info.minZoom.toDouble(), info.maxZoom.toDouble())
-                                        if (pendingRecenterToOffline || curZoom < info.minZoom || curZoom > info.maxZoom) {
-                                            mapView.controller.setZoom(targetZoom)
-                                        }
-                                        if (pendingRecenterToOffline) {
-                                            mapView.controller.setCenter(GeoPoint(info.centerLat, info.centerLon))
-                                            pendingRecenterToOffline = false
-                                        }
-                                    }.onFailure { err ->
-                                        onStatus("Offline .mbtiles error: ${err.message}")
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val tapOverlay = mapView.overlays.firstOrNull { it is MapEventsOverlay }
-                    mapView.overlays.clear()
-                    if (tapOverlay != null) mapView.overlays.add(tapOverlay)
-
-                    if (waypoints.size >= 2) {
-                        val route = Polyline().apply {
-                            setPoints(waypoints.map { GeoPoint(it.lat, it.lon) })
-                            outlinePaint.color = AndroidColor.CYAN
-                            outlinePaint.strokeWidth = 6f
-                        }
-                        mapView.overlays.add(route)
-                    }
-
-                    waypoints.forEach { wp ->
-                        val marker = Marker(mapView).apply {
-                            position = GeoPoint(wp.lat, wp.lon)
-                            title = "WP${wp.seq} • ${wp.action} • ${wp.alt_m}m"
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                            setOnMarkerClickListener { _, _ ->
-                                waypointPendingDelete = wp
-                                true
-                            }
-                        }
-                        mapView.overlays.add(marker)
-                    }
-
-                    if (telemetry.fc.gps_fix >= 2 && (telemetry.fc.lat != 0.0 || telemetry.fc.lon != 0.0)) {
-                        val plane = Marker(mapView).apply {
-                            position = GeoPoint(telemetry.fc.lat, telemetry.fc.lon)
-                            title = "MC-01 (${fmt(telemetry.fc.baro_alt, 1)}m)"
-                            rotation = (-telemetry.fc.yaw).toFloat()
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        }
-                        mapView.overlays.add(plane)
-                    }
-                    mapView.invalidate()
-                }
-            )
-
-            // Floating Top-Left Layer Switcher (SAT / STREET / OFFLINE) + Save Area (+DEM)
-            Surface(
-                color = Color(0xCC121212),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    MapLayerMode.entries.forEach { mode ->
-                        val enabled = mode != MapLayerMode.OFFLINE || offlineMapFile != null
-                        FilterChip(
-                            selected = mapLayerMode == mode,
-                            enabled = enabled,
-                            onClick = {
-                                if (mode == MapLayerMode.OFFLINE && offlineMapFile != null) {
-                                    pendingRecenterToOffline = false
-                                }
-                                onSelectLayerMode(mode)
-                                onStatus(
-                                    when (mode) {
-                                        MapLayerMode.SATELLITE -> "Layer: ${satProvider.label}"
-                                        MapLayerMode.STREET -> "Layer: Street map"
-                                        MapLayerMode.OFFLINE -> "Layer: Offline .mbtiles (${offlineMapFile?.name ?: "none"})"
-                                    }
-                                )
-                            },
-                            label = { Text(mode.label, fontSize = 10.sp) },
-                            modifier = Modifier.height(26.dp)
-                        )
-                    }
-                    FilledTonalButton(
-                        onClick = { startOfflineAreaDownload() },
-                        enabled = !isDownloading && mapLayerMode != MapLayerMode.OFFLINE,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp)
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = "Save Offline", modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text(
-                            if (isDownloading) downloadProgressText.ifEmpty { "..." }
-                            else if (includeDemOnSave) "Save+DEM" else "Save Area",
-                            fontSize = 10.sp,
-                            maxLines = 1
-                        )
-                    }
+        DisposableEffect(Unit) {
+            onDispose {
+                mapViewRef?.let { mv ->
+                    val c = mv.mapCenter
+                    onViewportSaved(GeoPoint(c.latitude, c.longitude), mv.zoomLevelDouble)
+                    mv.onPause()
+                    mv.onDetach()
                 }
             }
+        }
 
+        // Top-Left Floating Layer Switcher (SAT / STREET / OFFLINE) + Save+DEM
+        Surface(
+            color = Color(0xD9121212),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .zIndex(5f)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                MapLayerMode.entries.forEach { mode ->
+                    val enabled = mode != MapLayerMode.OFFLINE || offlineMapFile != null
+                    FilterChip(
+                        selected = mapLayerMode == mode,
+                        enabled = enabled,
+                        onClick = {
+                            if (mode == MapLayerMode.OFFLINE && offlineMapFile != null) {
+                                pendingRecenterToOffline = false
+                            }
+                            onSelectLayerMode(mode)
+                            onStatus(
+                                when (mode) {
+                                    MapLayerMode.SATELLITE -> "Layer: ${satProvider.label}"
+                                    MapLayerMode.STREET -> "Layer: Street map"
+                                    MapLayerMode.OFFLINE -> "Layer: Offline .mbtiles (${offlineMapFile?.name ?: "none"})"
+                                }
+                            )
+                        },
+                        label = { Text(mode.label, fontSize = 10.sp) },
+                        modifier = Modifier.height(26.dp)
+                    )
+                }
+                FilledTonalButton(
+                    onClick = { startOfflineAreaDownload() },
+                    enabled = !isDownloading && mapLayerMode != MapLayerMode.OFFLINE,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(26.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = "Save Offline", modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        if (isDownloading) downloadProgressText.ifEmpty { "..." }
+                        else if (includeDemOnSave) "Save+DEM" else "Save Area",
+                        fontSize = 10.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Bottom-Left Recenter FAB + Quick Undo when side panel is collapsed
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(10.dp)
+                .zIndex(5f),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             SmallFloatingActionButton(
                 onClick = {
                     val fc = telemetry.fc
@@ -1135,160 +1049,386 @@ private fun MapTab(
                     } else {
                         onStatus("No valid aircraft coordinates yet")
                     }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(10.dp)
+                }
             ) {
                 Icon(Icons.Default.MyLocation, contentDescription = "Center on aircraft or offline map")
             }
-        }
 
-        DisposableEffect(Unit) {
-            onDispose {
-                mapViewRef?.let { mv ->
-                    val c = mv.mapCenter
-                    onViewportSaved(GeoPoint(c.latitude, c.longitude), mv.zoomLevelDouble)
-                    mv.onPause()
-                    mv.onDetach()
+            if (!isSidePanelOpen && waypoints.isNotEmpty()) {
+                FilledTonalButton(
+                    onClick = {
+                        val removedSeq = waypoints.last().seq
+                        onWaypointsChange(waypoints.dropLast(1))
+                        onStatus("Undid WP$removedSeq")
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(Icons.Default.Undo, contentDescription = "Undo", modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Undo WP", fontSize = 11.sp)
                 }
             }
         }
 
-        // Compact Waypoints & Mission Panel
-        Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            Column(
+        // Top-Right Floating Expand Button (shown when side panel is collapsed)
+        if (!isSidePanelOpen) {
+            Surface(
+                color = Color(0xE61A202C),
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .zIndex(6f)
             ) {
                 Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    FilterChip(
-                        selected = nextAction == "NAV",
-                        onClick = { nextAction = "NAV" },
-                        label = { Text("NAV", fontSize = 11.sp) },
-                        modifier = Modifier.height(30.dp)
-                    )
-                    FilterChip(
-                        selected = nextAction == "STAGE2_HANDOFF",
-                        onClick = { nextAction = "STAGE2_HANDOFF" },
-                        label = { Text("S2", fontSize = 11.sp) },
-                        modifier = Modifier.height(30.dp)
-                    )
-                    Spacer(Modifier.weight(1f))
-                    OutlinedButton(
-                        onClick = { showMapSettings = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(30.dp)
+                    FilledTonalButton(
+                        onClick = {
+                            panelSection = 0
+                            isSidePanelOpen = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
                     ) {
-                        Icon(Icons.Default.Settings, contentDescription = "Map settings", modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("${cruiseAltText.ifEmpty { "80" }}m / DEM", fontSize = 11.sp, maxLines = 1)
+                        Icon(Icons.Default.ChevronLeft, contentDescription = "Open Panel", modifier = Modifier.size(16.dp))
+                        Text("WPs (${waypoints.size})", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            panelSection = 1
+                            isSidePanelOpen = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Icon(Icons.Default.Tune, contentDescription = "Settings", modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Settings", fontSize = 11.sp)
                     }
                 }
+            }
+        }
 
-                Text(
-                    text = "SAT: $mapFileName • DEM: ${if (offlineDemFile != null) "OK" else "None"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
-
-                HorizontalDivider()
-
-                if (waypoints.isEmpty()) {
-                    Box(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentAlignment = Alignment.Center
+        // Expandable Right-Side Overlay Panel (Waypoints + Map/DEM/Pi Settings)
+        AnimatedVisibility(
+            visible = isSidePanelOpen,
+            enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
+            exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(325.dp)
+                .zIndex(8f)
+        ) {
+            Surface(
+                color = Color(0xF2181C24),
+                tonalElevation = 8.dp,
+                shadowElevation = 10.dp,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Drawer Header with Section Tabs + Collapse Button
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = "Tap the map to add waypoints.\nTap any marker or trash icon to remove.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        FilterChip(
+                            selected = panelSection == 0,
+                            onClick = { panelSection = 0 },
+                            label = { Text("Waypoints (${waypoints.size})", fontSize = 11.sp) },
+                            modifier = Modifier.height(30.dp)
                         )
+                        FilterChip(
+                            selected = panelSection == 1,
+                            onClick = { panelSection = 1 },
+                            label = { Text("Settings / DEM", fontSize = 11.sp) },
+                            modifier = Modifier.height(30.dp)
+                        )
+                        Spacer(Modifier.weight(1f))
+                        IconButton(
+                            onClick = { isSidePanelOpen = false },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(Icons.Default.ChevronRight, contentDescription = "Collapse Panel")
+                        }
                     }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        items(waypoints, key = { "${it.seq}-${it.lat}-${it.lon}" }) { wp ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
+
+                    HorizontalDivider()
+
+                    if (panelSection == 0) {
+                        // Section 0: Waypoints List & Mission Send
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Tap:", fontSize = 11.sp)
+                            FilterChip(
+                                selected = nextAction == "NAV",
+                                onClick = { nextAction = "NAV" },
+                                label = { Text("NAV", fontSize = 11.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                            FilterChip(
+                                selected = nextAction == "STAGE2_HANDOFF",
+                                onClick = { nextAction = "STAGE2_HANDOFF" },
+                                label = { Text("S2 HANDOFF", fontSize = 11.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Text("${cruiseAltText.ifEmpty { "80" }}m", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        if (waypoints.isEmpty()) {
+                            Box(
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${if (wp.action == "STAGE2_HANDOFF") "S2" else "NAV"})",
+                                    text = "Tap anywhere on the full-screen map to add waypoints.\nTap any marker or trash icon to remove.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    modifier = Modifier.weight(1f)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                IconButton(
-                                    onClick = { removeWaypointAt(wp.seq) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Remove WP${wp.seq}",
-                                        tint = Color(0xFFEF5350),
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                items(waypoints, key = { "${it.seq}-${it.lat}-${it.lon}" }) { wp ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${if (wp.action == "STAGE2_HANDOFF") "S2" else "NAV"})",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = { removeWaypointAt(wp.seq) },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Delete,
+                                                contentDescription = "Remove WP${wp.seq}",
+                                                tint = Color(0xFFEF5350),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = {
-                            if (waypoints.isNotEmpty()) {
-                                val removedSeq = waypoints.last().seq
-                                onWaypointsChange(waypoints.dropLast(1))
-                                onStatus("Undid WP$removedSeq")
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (waypoints.isNotEmpty()) {
+                                        val removedSeq = waypoints.last().seq
+                                        onWaypointsChange(waypoints.dropLast(1))
+                                        onStatus("Undid WP$removedSeq")
+                                    }
+                                },
+                                enabled = waypoints.isNotEmpty(),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("Undo", fontSize = 11.sp)
                             }
-                        },
-                        enabled = waypoints.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text("Undo", fontSize = 11.sp)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onWaypointsChange(emptyList())
-                            onStatus("Cleared all waypoints")
-                        },
-                        enabled = waypoints.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text("Clear", fontSize = 11.sp)
-                    }
-                    Button(
-                        onClick = {
-                            val alt = cruiseAltText.toIntOrNull() ?: 80
-                            val payload = MissionPayload(
-                                map_file = mapFileName.trim(),
-                                dem_file = demFileName.trim(),
-                                sync_to_fc = syncToFc,
-                                cruise_alt_m = alt,
-                                waypoints = waypoints
+                            OutlinedButton(
+                                onClick = {
+                                    onWaypointsChange(emptyList())
+                                    onStatus("Cleared all waypoints")
+                                },
+                                enabled = waypoints.isNotEmpty(),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("Clear", fontSize = 11.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    val alt = cruiseAltText.toIntOrNull() ?: 80
+                                    val payload = MissionPayload(
+                                        map_file = mapFileName.trim(),
+                                        dem_file = demFileName.trim(),
+                                        sync_to_fc = syncToFc,
+                                        cruise_alt_m = alt,
+                                        waypoints = waypoints
+                                    )
+                                    apiClient.postMission(payload) { ok, body ->
+                                        onStatus(if (ok) "Mission uploaded (${waypoints.size} WPs)" else "Upload error: $body")
+                                    }
+                                },
+                                enabled = waypoints.isNotEmpty(),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("Send (${waypoints.size})", fontSize = 12.sp)
+                            }
+                        }
+                    } else {
+                        // Section 1: Satellite Source, DEM, Offline Files, Pi Upload, Altitude
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Satellite Source", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SatelliteProvider.entries.forEach { p ->
+                                    FilterChip(
+                                        selected = satProvider == p,
+                                        onClick = {
+                                            onSelectSatProvider(p)
+                                            onStatus("Satellite provider: ${p.label}")
+                                        },
+                                        label = { Text(p.label, fontSize = 10.sp) },
+                                        modifier = Modifier.height(28.dp)
+                                    )
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Auto-download DEM with Save", fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                Switch(checked = includeDemOnSave, onCheckedChange = { includeDemOnSave = it })
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = { startOfflineAreaDownload() },
+                                    enabled = !isDownloading,
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Save Sat+DEM", fontSize = 11.sp, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { startDemOnlyDownload() },
+                                    enabled = !isDownloading,
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Get DEM Only", fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = { mbtilesPicker.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Import Sat", fontSize = 11.sp, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { demPicker.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Import DEM", fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+
+                            HorizontalDivider()
+                            Text("Transfer to Pi / Downloads", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = {
+                                        val f = offlineMapFile ?: return@Button
+                                        onStatus("Uploading ${f.name} to Orange Pi...")
+                                        apiClient.uploadMapFile(f, "satellite") { ok, body ->
+                                            onStatus(if (ok) "Map uploaded to Pi: ${f.name}" else "Map upload failed: $body")
+                                        }
+                                    },
+                                    enabled = offlineMapFile != null,
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Sat → Pi", fontSize = 11.sp, maxLines = 1)
+                                }
+                                Button(
+                                    onClick = {
+                                        val f = offlineDemFile ?: return@Button
+                                        onStatus("Uploading ${f.name} to Orange Pi...")
+                                        apiClient.uploadMapFile(f, "dem") { ok, body ->
+                                            onStatus(if (ok) "DEM uploaded to Pi: ${f.name}" else "DEM upload failed: $body")
+                                        }
+                                    },
+                                    enabled = offlineDemFile != null,
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("DEM → Pi", fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val exported = mutableListOf<String>()
+                                    offlineMapFile?.let { f ->
+                                        if (exportFileToDownloads(context, f)) exported.add(f.name)
+                                    }
+                                    offlineDemFile?.let { f ->
+                                        if (exportFileToDownloads(context, f)) exported.add(f.name)
+                                    }
+                                    onStatus(
+                                        if (exported.isNotEmpty()) "Exported to Download/MC01GCS: ${exported.joinToString()}"
+                                        else "Save a Satellite or DEM area first"
+                                    )
+                                },
+                                enabled = offlineMapFile != null || offlineDemFile != null,
+                                modifier = Modifier.fillMaxWidth().height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Export Sat & DEM to Downloads", fontSize = 11.sp)
+                            }
+
+                            HorizontalDivider()
+
+                            OutlinedTextField(
+                                value = cruiseAltText,
+                                onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
+                                label = { Text("Waypoint Altitude (m AGL)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth()
                             )
-                            apiClient.postMission(payload) { ok, body ->
-                                onStatus(if (ok) "Mission uploaded (${waypoints.size} WPs)" else "Upload error: $body")
+                            OutlinedTextField(
+                                value = mapFileName,
+                                onValueChange = onMapFileNameChange,
+                                label = { Text("Pi Map File (.mbtiles)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = demFileName,
+                                onValueChange = onDemFileNameChange,
+                                label = { Text("Pi DEM File (.mbtiles)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Sync waypoints to CoreWing FC", fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                Switch(checked = syncToFc, onCheckedChange = { syncToFc = it })
                             }
-                        },
-                        enabled = waypoints.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                        modifier = Modifier.weight(1f).height(34.dp)
-                    ) {
-                        Text("Send (${waypoints.size})", fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -1829,7 +1969,7 @@ private fun inspectMbTiles(file: File): MbTilesInfo {
     }
 }
 
-private fun queryTerrariumElevationMeters(demFile: File, lat: Double, lon: Double): Double? {
+internal fun queryTerrariumElevationMeters(demFile: File, lat: Double, lon: Double): Double? {
     val db = SQLiteDatabase.openDatabase(demFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
     return db.use { sqlite ->
         var z = -1
@@ -1983,7 +2123,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                     }
                     val req = Request.Builder()
                         .url(url)
-                        .header("User-Agent", "MC01GCS/0.4")
+                        .header("User-Agent", "MC01GCS/0.5")
                         .build()
                     val bytes = runCatching {
                         http.newCall(req).execute().use { resp ->
@@ -2088,7 +2228,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                     val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                     val req = Request.Builder()
                         .url(url)
-                        .header("User-Agent", "MC01GCS/0.4")
+                        .header("User-Agent", "MC01GCS/0.5")
                         .build()
                     val bytes = runCatching {
                         http.newCall(req).execute().use { resp ->
@@ -2186,5 +2326,5 @@ private fun copyUriToAppFileAsync(
     }.start()
 }
 
-private fun fmt(value: Double, decimals: Int): String =
+internal fun fmt(value: Double, decimals: Int): String =
     String.format(Locale.US, "%.${decimals}f", value)
