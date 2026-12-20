@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "MC01GCS/0.6 ($packageName)"
+            userAgentValue = "MC01GCS/0.7 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -758,9 +758,17 @@ private fun MapTab(
         downloadProgressText = "SAT..."
         onStatus("Saving ${saveRadius.label} radius ${satProvider.label} area...")
 
+        val viewCenterLat = mv.mapCenter.latitude
+        val viewCenterLon = mv.mapCenter.longitude
+        val currentViewBounds = mv.boundingBox
+        val currentWps = latestWaypoints.toList()
         downloadSatelliteAreaToMbTilesAsync(
             context = context,
-            bounds = expanded,
+            outerBounds = expanded,
+            viewBounds = currentViewBounds,
+            centerLat = viewCenterLat,
+            centerLon = viewCenterLon,
+            waypoints = currentWps,
             provider = satProvider,
             mergeIntoFile = mergeSatTarget,
             mainHandler = mainHandler,
@@ -951,11 +959,12 @@ private fun MapTab(
                                     mapView.setUseDataConnection(false)
                                     mapView.setTileProvider(provider)
                                     mapView.setTileSource(offlineSource)
-                                    mapView.minZoomLevel = info.minZoom.toDouble()
-                                    mapView.maxZoomLevel = info.maxZoom.toDouble()
+                                    val allowMaxZoom = max(info.maxZoom + 2, 20).coerceAtMost(21).toDouble()
+                                    mapView.minZoomLevel = min(info.minZoom, 13).toDouble()
+                                    mapView.maxZoomLevel = allowMaxZoom
 
                                     val curZoom = mapView.zoomLevelDouble
-                                    val targetZoom = curZoom.coerceIn(info.minZoom.toDouble(), info.maxZoom.toDouble())
+                                    val targetZoom = curZoom.coerceIn(info.minZoom.toDouble(), allowMaxZoom)
                                     if (pendingRecenterToOffline || curZoom < info.minZoom || curZoom > info.maxZoom) {
                                         mapView.controller.setZoom(targetZoom)
                                     }
@@ -2175,9 +2184,45 @@ private fun computeUnionBounds(existing: BoundingBox?, added: BoundingBox): Boun
     )
 }
 
+private fun boundsAroundPoint(lat: Double, lon: Double, radiusKm: Double): BoundingBox {
+    val dLat = radiusKm / 111.32
+    val dLon = radiusKm / (111.32 * cos(Math.toRadians(lat)).coerceAtLeast(0.15))
+    return BoundingBox(lat + dLat, lon + dLon, lat - dLat, lon - dLon)
+}
+
+private fun addTilesForBounds(
+    dest: LinkedHashSet<Triple<Int, Int, Int>>,
+    bounds: BoundingBox,
+    zMin: Int,
+    zMax: Int,
+    maxAddLimit: Int = Int.MAX_VALUE
+) {
+    for (z in zMin..zMax) {
+        val x0 = lonToTileX(bounds.lonWest, z)
+        val x1 = lonToTileX(bounds.lonEast, z)
+        val y0 = latToTileY(bounds.latNorth, z)
+        val y1 = latToTileY(bounds.latSouth, z)
+        val minX = min(x0, x1)
+        val maxX = max(x0, x1)
+        val minY = min(y0, y1)
+        val maxY = max(y0, y1)
+        val count = (maxX - minX + 1).toLong() * (maxY - minY + 1).toLong()
+        if (count > maxAddLimit.toLong()) continue
+        for (x in minX..maxX) {
+            for (y in minY..maxY) {
+                dest.add(Triple(z, x, y))
+            }
+        }
+    }
+}
+
 private fun downloadSatelliteAreaToMbTilesAsync(
     context: Context,
-    bounds: BoundingBox,
+    outerBounds: BoundingBox,
+    viewBounds: BoundingBox,
+    centerLat: Double,
+    centerLon: Double,
+    waypoints: List<Waypoint>,
     provider: SatelliteProvider,
     mergeIntoFile: File?,
     mainHandler: Handler,
@@ -2188,16 +2233,52 @@ private fun downloadSatelliteAreaToMbTilesAsync(
         var createdNewFile: File? = null
         val pool = Executors.newFixedThreadPool(4)
         try {
-            val minZ = 13
-            var maxZ = if (provider == SatelliteProvider.GOOGLE) 18 else 17
-            var tilesToFetch = buildTileListForBounds(bounds, minZ, maxZ)
-            while (tilesToFetch.size > 1400 && maxZ > 15) {
-                maxZ -= 1
-                tilesToFetch = buildTileListForBounds(bounds, minZ, maxZ)
+            // Tiered zoom pyramid so outer radius never starves high-zoom detail:
+            //   Z13-Z15: full outer radius (wide panning, zero blank edges)
+            //   Z16-Z17: core flight zone (~1.4 km radius + 350 m around every waypoint)
+            //   Z18:     high-detail core (~700 m radius + visible screen + 250 m around waypoints)
+            //   Z19:     ultra-detail core (~320 m radius + 120 m around waypoints, Google Sat only)
+            val tileSet = LinkedHashSet<Triple<Int, Int, Int>>()
+
+            // Tier 1: Wide regional context (Z13-Z15)
+            addTilesForBounds(tileSet, outerBounds, 13, 15, maxAddLimit = 500)
+
+            // Tier 2: Core flight area (Z16-Z17)
+            val midBounds = boundsAroundPoint(centerLat, centerLon, 1.4)
+            addTilesForBounds(tileSet, midBounds, 16, 17, maxAddLimit = 450)
+            addTilesForBounds(tileSet, viewBounds, 16, 17, maxAddLimit = 250)
+            for (wp in waypoints) {
+                addTilesForBounds(tileSet, boundsAroundPoint(wp.lat, wp.lon, 0.35), 16, 17, maxAddLimit = 80)
             }
-            if (tilesToFetch.size > 1400) {
-                throw IllegalStateException("Selected area is very large (${tilesToFetch.size} tiles). Pick a smaller radius (1 km or 2 km).")
+
+            // Tier 3: High-detail Z18 (Google Sat only; Esri caps at Z17)
+            if (provider == SatelliteProvider.GOOGLE) {
+                val z18Bounds = boundsAroundPoint(centerLat, centerLon, 0.70)
+                addTilesForBounds(tileSet, z18Bounds, 18, 18, maxAddLimit = 350)
+                addTilesForBounds(tileSet, viewBounds, 18, 18, maxAddLimit = 220)
+                for (wp in waypoints) {
+                    addTilesForBounds(tileSet, boundsAroundPoint(wp.lat, wp.lon, 0.22), 18, 18, maxAddLimit = 64)
+                }
+
+                // Tier 4: Ultra-detail Z19 around launch/center & waypoints (budget-guarded)
+                if (tileSet.size < 1050) {
+                    val z19Bounds = boundsAroundPoint(centerLat, centerLon, 0.32)
+                    addTilesForBounds(tileSet, z19Bounds, 19, 19, maxAddLimit = 240)
+                    addTilesForBounds(tileSet, viewBounds, 19, 19, maxAddLimit = 180)
+                    for (wp in waypoints) {
+                        if (tileSet.size >= 1350) break
+                        addTilesForBounds(tileSet, boundsAroundPoint(wp.lat, wp.lon, 0.12), 19, 19, maxAddLimit = 49)
+                    }
+                }
             }
+
+            val tilesToFetch = tileSet.toList()
+            if (tilesToFetch.isEmpty()) {
+                throw IllegalStateException("No tiles selected for this region. Zoom closer and retry.")
+            }
+
+            val minZ = tilesToFetch.minOf { it.first }
+            val maxZ = tilesToFetch.maxOf { it.first }
 
             val dir = File(context.filesDir, "maps").apply { mkdirs() }
             val merging = mergeIntoFile != null && mergeIntoFile.exists()
@@ -2238,7 +2319,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "MC01GCS/0.6")
+                            .header("User-Agent", "MC01GCS/0.7")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -2268,9 +2349,9 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                 }
                 futures.forEach { it.get() }
 
-                val finalBounds = computeUnionBounds(prevInfo?.bounds, bounds)
-                val centerLat = (finalBounds.latNorth + finalBounds.latSouth) / 2.0
-                val centerLon = (finalBounds.lonWest + finalBounds.lonEast) / 2.0
+                val finalBounds = computeUnionBounds(prevInfo?.bounds, outerBounds)
+                val finalCenterLat = (finalBounds.latNorth + finalBounds.latSouth) / 2.0
+                val finalCenterLon = (finalBounds.lonWest + finalBounds.lonEast) / 2.0
                 var actualMinZ = minZ
                 var actualMaxZ = maxZ
                 sqlite.rawQuery("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles", null).use { c ->
@@ -2287,7 +2368,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         "version" to "1.1",
                         "format" to "jpg",
                         "bounds" to "${finalBounds.lonWest},${finalBounds.latSouth},${finalBounds.lonEast},${finalBounds.latNorth}",
-                        "center" to "$centerLon,$centerLat,${min(actualMaxZ, 16)}",
+                        "center" to "$finalCenterLon,$finalCenterLat,${min(actualMaxZ, 17)}",
                         "minzoom" to actualMinZ.toString(),
                         "maxzoom" to actualMaxZ.toString()
                     )
@@ -2367,7 +2448,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "MC01GCS/0.6")
+                            .header("User-Agent", "MC01GCS/0.7")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
