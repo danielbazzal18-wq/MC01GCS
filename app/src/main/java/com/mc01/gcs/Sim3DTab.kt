@@ -40,7 +40,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mc01.gcs.api.PiApiClient
+import com.mc01.gcs.api.ComputerApiClient
+import com.mc01.gcs.api.FrameType
 import com.mc01.gcs.api.TelemetryPacket
 import com.mc01.gcs.api.Waypoint
 import kotlinx.coroutines.delay
@@ -102,13 +103,14 @@ private data class SimFlightState(
     val headingRad: Float = 0f,
     val pitchRad: Float = 0f,
     val rollRad: Float = 0f,
+    val rotorSpinRad: Float = 0f,
     val targetWpIdx: Int = 1,
     val distToTargetM: Float = 0f,
     val stage2Active: Boolean = false,
-    val ch2Pwm: Int = 1500, // Left Elevon (Active)
-    val ch3Pwm: Int = 1500, // Right Elevon (Active)
-    val ch4Pwm: Int = 1500, // Left Wing Flap (Future)
-    val ch5Pwm: Int = 1500, // Right Wing Flap (Future)
+    val ch2Pwm: Int = 1500,
+    val ch3Pwm: Int = 1500,
+    val ch4Pwm: Int = 1500,
+    val ch5Pwm: Int = 1500,
     val trail: List<Vec3> = emptyList()
 )
 
@@ -127,9 +129,11 @@ private data class SortedQuad(
 
 @Composable
 internal fun Sim3DTab(
-    apiClient: PiApiClient,
+    apiClient: ComputerApiClient,
     mainHandler: Handler,
     telemetry: TelemetryPacket,
+    frameType: FrameType,
+    aircraftName: String,
     waypoints: List<Waypoint>,
     offlineMapFile: File?,
     offlineDemFile: File?,
@@ -140,12 +144,12 @@ internal fun Sim3DTab(
     var camMode by remember { mutableStateOf(SimCamMode.CHASE) }
     var isPlaying by remember { mutableStateOf(false) }
     var loopRoute by remember { mutableStateOf(true) }
-    var airspeedMs by remember { mutableFloatStateOf(18f) }
+    var airspeedMs by remember { mutableFloatStateOf(if (frameType.isMultirotor) 12f else 18f) }
     var simSpeed by remember { mutableFloatStateOf(1f) }
     var invertPitch by remember { mutableStateOf(false) }
     var invertRoll by remember { mutableStateOf(false) }
 
-    // Servo config: 2-servo Elevons active now; optional +2 Wing Flaps (CH4/CH5) for future build
+    // Optional Wing Flaps (CH4/CH5 for Flying Wing, CH5 for Standard/V-Tail)
     var wingFlapsEnabled by remember { mutableStateOf(false) }
     var flapDeployPct by remember { mutableFloatStateOf(0f) }
 
@@ -158,7 +162,7 @@ internal fun Sim3DTab(
     var propRemovedConfirmed by remember { mutableStateOf(false) }
     var liveServoEnabled by remember { mutableStateOf(false) }
     var servoTxCount by remember { mutableIntStateOf(0) }
-    var lastServoTxStatus by remember { mutableStateOf("Standby (2-Ch Elevons)") }
+    var lastServoTxStatus by remember { mutableStateOf("Standby (${frameType.shortLabel})") }
 
     // Orbit camera controls (draggable on the 3D canvas)
     var orbitYawDeg by remember { mutableFloatStateOf(35f) }
@@ -199,6 +203,7 @@ internal fun Sim3DTab(
             headingRad = initHeading,
             pitchRad = 0f,
             rollRad = 0f,
+            rotorSpinRad = 0f,
             targetWpIdx = if (wps.size > 1) 1 else 0,
             distToTargetM = dist,
             stage2Active = false,
@@ -240,6 +245,7 @@ internal fun Sim3DTab(
         }.start()
     }
 
+    val latestFrame by rememberUpdatedState(frameType)
     val latestWaypoints3D by rememberUpdatedState(simWaypoints)
     val latestLoop by rememberUpdatedState(loopRoute)
     val latestAirspeed by rememberUpdatedState(airspeedMs)
@@ -272,31 +278,51 @@ internal fun Sim3DTab(
             val dz = target.pos.z - cur.pos.z
             val desiredHeading = atan2(dx, dz)
             val headingErr = wrapPi(desiredHeading - cur.headingRad)
-
-            // Coordinated bank-to-turn controller
-            val maxBank = 0.72f
-            val desiredRoll = (headingErr * 1.35f).coerceIn(-maxBank, maxBank)
-            val newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 4.5f)
-
-            val speed = latestAirspeed.coerceIn(10f, 35f)
-            val turnRate = ((9.81f * tan(newRoll)) / speed).coerceIn(-1.4f, 1.4f)
-            val newHeading = wrapPi(cur.headingRad + turnRate * dt)
-
-            // Altitude hold controller (follows DEM + AGL)
             val altErr = target.pos.y - cur.pos.y
-            val maxPitch = 0.35f
-            val desiredPitch = (altErr * 0.025f).coerceIn(-maxPitch, maxPitch)
-            val newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 4.0f)
 
-            // Advance 3D aircraft position
-            val nextX = cur.pos.x + speed * cos(newPitch) * sin(newHeading) * dt
-            val nextZ = cur.pos.z + speed * cos(newPitch) * cos(newHeading) * dt
-            val nextY = (cur.pos.y + speed * sin(newPitch) * dt).coerceAtLeast(5f)
+            val newRoll: Float
+            val newPitch: Float
+            val newHeading: Float
+            val nextX: Float
+            val nextY: Float
+            val nextZ: Float
+
+            if (latestFrame.isMultirotor) {
+                // Multirotor guidance: yaw smoothly to target, pitch forward to cruise, climb vertically
+                val maxTilt = 0.36f
+                val yawRate = (headingErr * 2.2f).coerceIn(-2.0f, 2.0f)
+                newHeading = wrapPi(cur.headingRad + yawRate * dt)
+                val horizDist = hypot(dx.toDouble(), dz.toDouble()).toFloat().coerceAtLeast(1f)
+                val speed = latestAirspeed.coerceIn(5f, 25f) * min(1f, horizDist / 25f).coerceAtLeast(0.35f)
+                val desiredPitch = (-0.22f * (speed / 15f)).coerceIn(-maxTilt, maxTilt)
+                val desiredRoll = (headingErr * 0.45f).coerceIn(-maxTilt, maxTilt)
+                newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 5f)
+                newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 5f)
+                val climbSpeed = (altErr * 0.6f).coerceIn(-5f, 5f)
+                nextX = cur.pos.x + (dx / horizDist) * speed * dt
+                nextZ = cur.pos.z + (dz / horizDist) * speed * dt
+                nextY = (cur.pos.y + climbSpeed * dt).coerceAtLeast(5f)
+            } else {
+                // Fixed-wing coordinated bank-to-turn + altitude hold
+                val maxBank = 0.72f
+                val desiredRoll = (headingErr * 1.35f).coerceIn(-maxBank, maxBank)
+                newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 4.5f)
+                val speed = latestAirspeed.coerceIn(10f, 35f)
+                val turnRate = ((9.81f * tan(newRoll)) / speed).coerceIn(-1.4f, 1.4f)
+                newHeading = wrapPi(cur.headingRad + turnRate * dt)
+                val maxPitch = 0.35f
+                val desiredPitch = (altErr * 0.025f).coerceIn(-maxPitch, maxPitch)
+                newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 4.0f)
+                nextX = cur.pos.x + speed * cos(newPitch) * sin(newHeading) * dt
+                nextZ = cur.pos.z + speed * cos(newPitch) * cos(newHeading) * dt
+                nextY = (cur.pos.y + speed * sin(newPitch) * dt).coerceAtLeast(5f)
+            }
+
             val nextPos = Vec3(nextX, nextY, nextZ)
-
             var nextTargetIdx = targetIdx
             val newDist = hypot((target.pos.x - nextX).toDouble(), (target.pos.z - nextZ).toDouble()).toFloat()
-            if (newDist < 22f) {
+            val captureRadius = if (latestFrame.isMultirotor) 12f else 22f
+            if (newDist < captureRadius) {
                 if (targetIdx + 1 < wps.size) {
                     nextTargetIdx = targetIdx + 1
                 } else if (latestLoop) {
@@ -311,22 +337,46 @@ internal fun Sim3DTab(
                     hypot((wp.pos.x - nextX).toDouble(), (wp.pos.z - nextZ).toDouble()) <= 150.0
             }
 
-            // Compute 2-servo Elevon PWM (CH2 Left Elevon, CH3 Right Elevon)
-            val pCmd = (newPitch / maxPitch).coerceIn(-1f, 1f) * if (latestInvertPitch) -1f else 1f
-            val rCmd = (newRoll / maxBank).coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
-            val ch2 = (1500f + pCmd * 320f + rCmd * 320f).roundToInt().coerceIn(1000, 2000)
-            val ch3 = (1500f + pCmd * 320f - rCmd * 320f).roundToInt().coerceIn(1000, 2000)
+            // Compute real-time PWM outputs per FrameType
+            val pNorm = (newPitch / 0.35f).coerceIn(-1f, 1f) * if (latestInvertPitch) -1f else 1f
+            val rNorm = (newRoll / 0.72f).coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
+            val yNorm = (headingErr / 1.2f).coerceIn(-1f, 1f)
+            val flapDelta = if (latestFlapsEnabled) (latestFlapPct / 100f * 400f).roundToInt() else 0
 
-            // Future 2-servo Wing Flaps (CH4 Left Flap, CH5 Right Flap mirrored)
+            val ch2: Int
+            val ch3: Int
             val ch4: Int
             val ch5: Int
-            if (latestFlapsEnabled) {
-                val flapDelta = (latestFlapPct / 100f * 400f).roundToInt()
-                ch4 = (1500 + flapDelta).coerceIn(1000, 2000)
-                ch5 = (1500 - flapDelta).coerceIn(1000, 2000)
-            } else {
-                ch4 = 1500
-                ch5 = 1500
+
+            when (latestFrame) {
+                FrameType.FLYING_WING -> {
+                    ch2 = (1500f + pNorm * 320f + rNorm * 320f).roundToInt().coerceIn(1000, 2000)
+                    ch3 = (1500f + pNorm * 320f - rNorm * 320f).roundToInt().coerceIn(1000, 2000)
+                    ch4 = (1500 + flapDelta).coerceIn(1000, 2000)
+                    ch5 = (1500 - flapDelta).coerceIn(1000, 2000)
+                }
+
+                FrameType.STANDARD_PLANE -> {
+                    ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000) // Aileron
+                    ch3 = (1500f + pNorm * 400f).roundToInt().coerceIn(1000, 2000) // Elevator
+                    ch4 = (1500f + yNorm * 360f).roundToInt().coerceIn(1000, 2000) // Rudder
+                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)                  // Flaps
+                }
+
+                FrameType.VTAIL_PLANE -> {
+                    ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000)                 // Aileron
+                    ch3 = (1500f + pNorm * 300f + yNorm * 300f).roundToInt().coerceIn(1000, 2000)  // L-VTail
+                    ch4 = (1500f + pNorm * 300f - yNorm * 300f).roundToInt().coerceIn(1000, 2000)  // R-VTail
+                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)                                  // Flaps
+                }
+
+                FrameType.QUADROTOR -> {
+                    // Gimbal tilt/pan stabilization simulation on Aux CH2/CH3
+                    ch2 = (1500f - pNorm * 280f).roundToInt().coerceIn(1000, 2000)
+                    ch3 = (1500f + yNorm * 260f).roundToInt().coerceIn(1000, 2000)
+                    ch4 = if (s2Active) 1900 else 1100
+                    ch5 = 1500
+                }
             }
 
             frameCounter += 1
@@ -341,6 +391,7 @@ internal fun Sim3DTab(
                 headingRad = newHeading,
                 pitchRad = newPitch,
                 rollRad = newRoll,
+                rotorSpinRad = (cur.rotorSpinRad + dt * 22f) % (2f * PI.toFloat()),
                 targetWpIdx = nextTargetIdx,
                 distToTargetM = newDist,
                 stage2Active = s2Active,
@@ -351,13 +402,21 @@ internal fun Sim3DTab(
                 trail = nextTrail
             )
 
-            // Stream throttled servo commands (~6.5 Hz) to Orange Pi
+            // Stream throttled servo commands (~6.5 Hz) to Computer if bench mirroring is active
             if (latestLiveServo) {
                 val now = System.currentTimeMillis()
-                val channelPayload = if (latestFlapsEnabled) {
-                    mapOf(2 to ch2, 3 to ch3, 4 to ch4, 5 to ch5)
-                } else {
-                    mapOf(2 to ch2, 3 to ch3)
+                val channelPayload = when (latestFrame) {
+                    FrameType.FLYING_WING -> if (latestFlapsEnabled) {
+                        mapOf(2 to ch2, 3 to ch3, 4 to ch4, 5 to ch5)
+                    } else {
+                        mapOf(2 to ch2, 3 to ch3)
+                    }
+                    FrameType.STANDARD_PLANE, FrameType.VTAIL_PLANE -> if (latestFlapsEnabled) {
+                        mapOf(2 to ch2, 3 to ch3, 4 to ch4, 5 to ch5)
+                    } else {
+                        mapOf(2 to ch2, 3 to ch3, 4 to ch4)
+                    }
+                    FrameType.QUADROTOR -> mapOf(2 to ch2, 3 to ch3)
                 }
                 val changedEnough = channelPayload.any { (k, v) ->
                     abs(v - (lastSentMap[k] ?: 1500)) >= 8
@@ -369,8 +428,8 @@ internal fun Sim3DTab(
                         mainHandler.post {
                             if (ok) {
                                 servoTxCount += 1
-                                val chLabel = if (latestFlapsEnabled) "CH2-5" else "CH2-3"
-                                lastServoTxStatus = "TX #$servoTxCount ($chLabel)"
+                                val chKeys = channelPayload.keys.sorted().joinToString(",") { "CH$it" }
+                                lastServoTxStatus = "TX #$servoTxCount ($chKeys)"
                             } else {
                                 lastServoTxStatus = "TX Err: ${body.take(26)}"
                             }
@@ -449,6 +508,7 @@ internal fun Sim3DTab(
                         }
                 ) {
                     drawSim3DScene(
+                        frameType = frameType,
                         wps = simWaypoints,
                         grid = terrainGrid,
                         satBitmap = if (showSatTexture) satTextureBitmap else null,
@@ -500,7 +560,7 @@ internal fun Sim3DTab(
                     }
                 }
 
-                // Floating Top-Right Terrain Overlay Toggles (Sat / Grid / DEM 1x-2x)
+                // Floating Top-Right Terrain Overlay Toggles
                 Surface(
                     color = Color(0xCC0D1117),
                     shape = RoundedCornerShape(10.dp),
@@ -545,7 +605,7 @@ internal fun Sim3DTab(
                     terrainGrid?.hasRealDem == true ->
                         "DEM 3D (Save Sat for imagery)"
                     else ->
-                        "Flat Grid (Save+DEM on Map tab)"
+                        "Flat Grid (Save on Map tab)"
                 }
                 Surface(
                     color = Color(0xCC0D1117),
@@ -554,9 +614,9 @@ internal fun Sim3DTab(
                 ) {
                     Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                         Text(
-                            text = "HDG ${((Math.toDegrees(flight.headingRad.toDouble()) + 360.0) % 360.0).roundToInt()}°  •  " +
-                                "ROLL ${Math.toDegrees(flight.rollRad.toDouble()).roundToInt()}°  •  " +
-                                "PITCH ${Math.toDegrees(flight.pitchRad.toDouble()).roundToInt()}°",
+                            text = "${aircraftName.ifBlank { frameType.displayName }} (${frameType.shortLabel})  •  " +
+                                "HDG ${((Math.toDegrees(flight.headingRad.toDouble()) + 360.0) % 360.0).roundToInt()}°  •  " +
+                                "R ${Math.toDegrees(flight.rollRad.toDouble()).roundToInt()}° / P ${Math.toDegrees(flight.pitchRad.toDouble()).roundToInt()}°",
                             color = Color(0xFF80DEEA),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -572,7 +632,7 @@ internal fun Sim3DTab(
             }
         }
 
-        // Right: Playback, 2-Servo Elevon Outputs, Optional Future Flaps & Live Bench Streaming
+        // Right: Playback, Frame-Adaptive Servo Outputs & Live Bench Streaming
         Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
             Column(
                 modifier = Modifier
@@ -589,7 +649,7 @@ internal fun Sim3DTab(
                         onClick = {
                             if (simWaypoints.size >= 2) {
                                 isPlaying = !isPlaying
-                                onStatus(if (isPlaying) "3D Simulation running" else "3D Simulation paused")
+                                onStatus(if (isPlaying) "3D Simulation running (${frameType.displayName})" else "3D Simulation paused")
                             }
                         },
                         enabled = simWaypoints.size >= 2,
@@ -618,42 +678,56 @@ internal fun Sim3DTab(
                     }
                 }
 
-                // Active 2-Servo Elevon Outputs
-                Text("Active Elevon Servos (2-Ch)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                ServoBarRow("CH2 L-Elevon", flight.ch2Pwm, Color(0xFF4FC3F7))
-                ServoBarRow("CH3 R-Elevon", flight.ch3Pwm, Color(0xFF81C784))
+                // Frame-specific active control outputs
+                Text("Real-Time Outputs (${frameType.displayName})", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                ServoBarRow("CH2 ${frameType.ch2Label}", flight.ch2Pwm, Color(0xFF4FC3F7))
+                ServoBarRow("CH3 ${frameType.ch3Label}", flight.ch3Pwm, Color(0xFF81C784))
 
-                // Optional Future 2-Servo Wing Flaps (CH4/CH5)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Future Wing Flaps (CH4/CH5)", fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                    Switch(
-                        checked = wingFlapsEnabled,
-                        onCheckedChange = { enabled ->
-                            wingFlapsEnabled = enabled
-                            if (!enabled) flapDeployPct = 0f
-                        }
-                    )
+                if (frameType == FrameType.STANDARD_PLANE || frameType == FrameType.VTAIL_PLANE) {
+                    ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
                 }
 
-                if (wingFlapsEnabled) {
-                    Text("Flap Deflection: ${flapDeployPct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                    Slider(
-                        value = flapDeployPct,
-                        onValueChange = { flapDeployPct = it },
-                        valueRange = 0f..100f,
-                        modifier = Modifier.height(28.dp)
-                    )
-                    ServoBarRow("CH4 L-Wing Flap", flight.ch4Pwm, Color(0xFFFFB74D))
-                    ServoBarRow("CH5 R-Wing Flap", flight.ch5Pwm, Color(0xFFFF8A65))
+                if (!frameType.isMultirotor) {
+                    val flapTitle = if (frameType == FrameType.FLYING_WING) {
+                        "Future Wing Flaps (CH4/CH5)"
+                    } else {
+                        "Wing Flaps (CH5)"
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(flapTitle, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = wingFlapsEnabled,
+                            onCheckedChange = { enabled ->
+                                wingFlapsEnabled = enabled
+                                if (!enabled) flapDeployPct = 0f
+                            }
+                        )
+                    }
+
+                    if (wingFlapsEnabled) {
+                        Text("Flap Deflection: ${flapDeployPct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = flapDeployPct,
+                            onValueChange = { flapDeployPct = it },
+                            valueRange = 0f..100f,
+                            modifier = Modifier.height(28.dp)
+                        )
+                        if (frameType == FrameType.FLYING_WING) {
+                            ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
+                        }
+                        ServoBarRow("CH5 ${frameType.ch5Label}", flight.ch5Pwm, Color(0xFFFF8A65))
+                    }
+                } else {
+                    ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
                 }
 
                 HorizontalDivider()
 
                 // Hardware-in-the-Loop Servo Streaming Toggle
-                Text("Live Plane Servo Output (Bench)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text("Live Servo Output (Bench)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(26.dp)) {
                     Checkbox(
                         checked = propRemovedConfirmed,
@@ -664,7 +738,7 @@ internal fun Sim3DTab(
                         enabled = !telemetry.fc.armed
                     )
                     Text(
-                        "Propeller removed (bench test only)",
+                        "Propeller(s) removed (bench test only)",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFFFB74D)
                     )
@@ -673,7 +747,7 @@ internal fun Sim3DTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            if (wingFlapsEnabled) "Send CH2-5 PWM to Pi" else "Send CH2-3 Elevons to Pi",
+                            text = "Send live PWM to Computer",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -692,12 +766,12 @@ internal fun Sim3DTab(
                 HorizontalDivider()
 
                 // Flight & Mix Tuning
-                Text("Airspeed: ${airspeedMs.roundToInt()} m/s  •  Speed: ${fmt(simSpeed.toDouble(), 1)}x", style = MaterialTheme.typography.bodySmall)
+                Text("Speed: ${airspeedMs.roundToInt()} m/s  •  Sim: ${fmt(simSpeed.toDouble(), 1)}x", style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Slider(
                         value = airspeedMs,
                         onValueChange = { airspeedMs = it },
-                        valueRange = 12f..30f,
+                        valueRange = if (frameType.isMultirotor) 5f..25f else 12f..30f,
                         modifier = Modifier.weight(1f).height(28.dp)
                     )
                     listOf(0.5f, 1f, 2f).forEach { spd ->
@@ -852,7 +926,6 @@ private fun buildSceneFromWaypoints(
         )
     }
 
-    // Stitch saved offline satellite tiles over the exact terrain grid footprint
     val latSouth = originLat + minZ / metersPerDegLat
     val latNorth = originLat + maxZ / metersPerDegLat
     val lonWest = originLon + minX / metersPerDegLon
@@ -897,7 +970,6 @@ private fun stitchOfflineSatelliteBitmap(
         }
         if (zooms.isEmpty()) return@use null
 
-        // Pick highest available zoom whose tile span stays fast (<= 64 tiles) and actually has tiles
         var bestZoom = -1
         for (z in zooms) {
             val x0 = floor(lonToTileXFloat(lonWest, z)).toInt()
@@ -982,6 +1054,7 @@ private fun stitchOfflineSatelliteBitmap(
 }
 
 private fun DrawScope.drawSim3DScene(
+    frameType: FrameType,
     wps: List<SimWaypoint3D>,
     grid: TerrainGrid?,
     satBitmap: Bitmap?,
@@ -1085,7 +1158,6 @@ private fun DrawScope.drawSim3DScene(
             project(Vec3(x, y, z))
         }
 
-        // Collect visible terrain quads and painter-sort back-to-front
         val quads = ArrayList<SortedQuad>((n - 1) * (n - 1))
         for (iz in 0 until n - 1) {
             for (ix in 0 until n - 1) {
@@ -1105,7 +1177,6 @@ private fun DrawScope.drawSim3DScene(
         quads.sortByDescending { it.depth }
 
         if (satBitmap != null && satPaint != null && quads.isNotEmpty()) {
-            // Draw satellite-textured triangles over the 3D DEM elevation mesh
             val texW = satBitmap.width.toFloat()
             val texH = satBitmap.height.toFloat()
             val invN = 1f / (n - 1).toFloat()
@@ -1121,12 +1192,10 @@ private fun DrawScope.drawSim3DScene(
                 val v0 = (1f - q.iz * invN) * texH
                 val v1 = (1f - (q.iz + 1) * invN) * texH
 
-                // Triangle 1: p00 -> p10 -> p11
                 verts[vi] = q.p00.x; verts[vi + 1] = q.p00.y; texs[vi] = u0; texs[vi + 1] = v0; vi += 2
                 verts[vi] = q.p10.x; verts[vi + 1] = q.p10.y; texs[vi] = u1; texs[vi + 1] = v0; vi += 2
                 verts[vi] = q.p11.x; verts[vi + 1] = q.p11.y; texs[vi] = u1; texs[vi + 1] = v1; vi += 2
 
-                // Triangle 2: p00 -> p11 -> p01
                 verts[vi] = q.p00.x; verts[vi + 1] = q.p00.y; texs[vi] = u0; texs[vi + 1] = v0; vi += 2
                 verts[vi] = q.p11.x; verts[vi + 1] = q.p11.y; texs[vi] = u1; texs[vi + 1] = v1; vi += 2
                 verts[vi] = q.p01.x; verts[vi + 1] = q.p01.y; texs[vi] = u0; texs[vi + 1] = v1; vi += 2
@@ -1151,7 +1220,6 @@ private fun DrawScope.drawSim3DScene(
                 }
             }
         } else if (quads.isNotEmpty()) {
-            // Solid elevation-shaded DEM terrain when no satellite image is loaded yet
             for (q in quads) {
                 val hRatio = (q.avgHeight / maxH).coerceIn(0f, 1f)
                 val fill = if (grid.hasRealDem) {
@@ -1175,7 +1243,6 @@ private fun DrawScope.drawSim3DScene(
             }
         }
 
-        // Optional DEM contour/wireframe overlay on top of satellite or shaded terrain
         if (showGridLines) {
             val lineAlpha = if (satBitmap != null) 0.24f else 0.45f
             for (iz in 0 until n) {
@@ -1285,7 +1352,7 @@ private fun DrawScope.drawSim3DScene(
         drawCircle(Color(0xBB000000), radius = 7.5f, center = Offset(shadowP.x, shadowP.y))
     }
 
-    // 5. Draw 3D MC-01P90 Fixed-Wing Aircraft + Animated Elevons (+ Optional Wing Flaps)
+    // 5. Draw Frame-Specific 3D Aircraft + Animated Control Surfaces
     val planeScale = if (camMode == SimCamMode.CHASE) 1.0f else (routeSpan / 260f).coerceIn(1.0f, 3.2f)
     fun localToWorld(lx: Float, ly: Float, lz: Float): Vec3 {
         val sx = lx * planeScale
@@ -1327,7 +1394,54 @@ private fun DrawScope.drawSim3DScene(
         drawPath(path, color = stroke, style = Stroke(width = 2.2f))
     }
 
-    // Main Wings
+    if (frameType == FrameType.QUADROTOR) {
+        // Quadrotor X-Frame
+        val arms = listOf(
+            Pair(localToWorld(-4.6f, 0f, 4.6f), localToWorld(4.6f, 0f, -4.6f)),
+            Pair(localToWorld(4.6f, 0f, 4.6f), localToWorld(-4.6f, 0f, -4.6f))
+        )
+        arms.forEach { (a, b) ->
+            val pa = project(a)
+            val pb = project(b)
+            if (pa != null && pb != null) {
+                drawLine(Color(0xFFECEFF1), Offset(pa.x, pa.y), Offset(pb.x, pb.y), strokeWidth = 5f, cap = StrokeCap.Round)
+            }
+        }
+        val body = listOf(
+            localToWorld(0f, 0.5f, 3.0f),
+            localToWorld(2.0f, 0.3f, 0.6f),
+            localToWorld(1.5f, 0.2f, -2.2f),
+            localToWorld(-1.5f, 0.2f, -2.2f),
+            localToWorld(-2.0f, 0.3f, 0.6f)
+        )
+        drawPoly3D(body, Color(0xEE42A5F5), Color.White)
+
+        // 4 Rotor Discs + Spinning Blades
+        val rotorCenters = listOf(
+            Triple(-4.6f, 0.6f, 4.6f),
+            Triple(4.6f, 0.6f, 4.6f),
+            Triple(-4.6f, 0.6f, -4.6f),
+            Triple(4.6f, 0.6f, -4.6f)
+        )
+        rotorCenters.forEachIndexed { idx, (rx, ry, rz) ->
+            val isFront = rz > 0f
+            val discColor = if (isFront) Color(0x66FF7043) else Color(0x6666BB6A)
+            val ringPts = (0 until 10).map { k ->
+                val ang = k * (2f * PI.toFloat() / 10f)
+                localToWorld(rx + cos(ang) * 2.4f, ry, rz + sin(ang) * 2.4f)
+            }
+            drawPoly3D(ringPts, discColor, Color.White.copy(alpha = 0.8f))
+            val bladeAng = flight.rotorSpinRad * if (idx % 2 == 0) 1f else -1f
+            val b1 = project(localToWorld(rx + cos(bladeAng) * 2.3f, ry + 0.1f, rz + sin(bladeAng) * 2.3f))
+            val b2 = project(localToWorld(rx - cos(bladeAng) * 2.3f, ry + 0.1f, rz - sin(bladeAng) * 2.3f))
+            if (b1 != null && b2 != null) {
+                drawLine(Color.White, Offset(b1.x, b1.y), Offset(b2.x, b2.y), strokeWidth = 2.4f)
+            }
+        }
+        return
+    }
+
+    // Fixed-Wing Frames (Flying Wing, Standard Plane, V-Tail)
     val leftWing = listOf(
         localToWorld(-0.9f, 0f, 2.2f),
         localToWorld(-8.5f, 0.3f, -1.2f),
@@ -1343,21 +1457,20 @@ private fun DrawScope.drawSim3DScene(
     drawPoly3D(leftWing, Color(0xEE42A5F5), Color.White)
     drawPoly3D(rightWing, Color(0xEE42A5F5), Color.White)
 
-    // Optional Future Wing Flaps (CH4 Left Flap, CH5 Right Flap)
+    // Optional Wing Flaps
     if (showWingFlaps) {
-        val leftFlapDrop = -((flight.ch4Pwm - 1500f) / 400f).coerceIn(0f, 1f) * 1.4f
-        val rightFlapDrop = -((1500f - flight.ch5Pwm) / 400f).coerceIn(0f, 1f) * 1.4f
+        val flapDrop = -((flight.ch5Pwm - 1500f).let { abs(it) } / 400f).coerceIn(0f, 1f) * 1.4f
         val leftFlap = listOf(
             localToWorld(-1.2f, 0f, -1.8f),
-            localToWorld(-5.5f, 0.2f, -2.5f),
-            localToWorld(-5.5f, 0.2f + leftFlapDrop, -3.7f),
-            localToWorld(-1.2f, leftFlapDrop, -3.0f)
+            localToWorld(-5.0f, 0.2f, -2.4f),
+            localToWorld(-5.0f, 0.2f + flapDrop, -3.6f),
+            localToWorld(-1.2f, flapDrop, -3.0f)
         )
         val rightFlap = listOf(
             localToWorld(1.2f, 0f, -1.8f),
-            localToWorld(5.5f, 0.2f, -2.5f),
-            localToWorld(5.5f, 0.2f + rightFlapDrop, -3.7f),
-            localToWorld(1.2f, rightFlapDrop, -3.0f)
+            localToWorld(5.0f, 0.2f, -2.4f),
+            localToWorld(5.0f, 0.2f + flapDrop, -3.6f),
+            localToWorld(1.2f, flapDrop, -3.0f)
         )
         drawPoly3D(leftFlap, Color(0xEEFFB74D), Color.White)
         drawPoly3D(rightFlap, Color(0xEEFF8A65), Color.White)
@@ -1373,31 +1486,139 @@ private fun DrawScope.drawSim3DScene(
     )
     drawPoly3D(fuselage, Color(0xF5ECEFF1), Color(0xFF263238))
 
-    // Animated Left & Right Elevons (CH2 & CH3)
-    val leftDeflY = ((flight.ch2Pwm - 1500f) / 500f) * 1.4f
-    val rightDeflY = ((flight.ch3Pwm - 1500f) / 500f) * 1.4f
-    val leftElevon = listOf(
-        localToWorld(-0.8f, 0.1f, -5.0f),
-        localToWorld(-4.2f, 0.6f, -6.0f),
-        localToWorld(-4.2f, 0.6f + leftDeflY, -7.6f),
-        localToWorld(-0.8f, 0.1f + leftDeflY, -7.0f)
-    )
-    val rightElevon = listOf(
-        localToWorld(0.8f, 0.1f, -5.0f),
-        localToWorld(4.2f, 0.6f, -6.0f),
-        localToWorld(4.2f, 0.6f + rightDeflY, -7.6f),
-        localToWorld(0.8f, 0.1f + rightDeflY, -7.0f)
-    )
-    drawPoly3D(leftElevon, Color(0xEEFF7043), Color.White)
-    drawPoly3D(rightElevon, Color(0xEE66BB6A), Color.White)
+    when (frameType) {
+        FrameType.FLYING_WING -> {
+            val leftDeflY = ((flight.ch2Pwm - 1500f) / 500f) * 1.4f
+            val rightDeflY = ((flight.ch3Pwm - 1500f) / 500f) * 1.4f
+            drawPoly3D(
+                listOf(
+                    localToWorld(-0.8f, 0.1f, -5.0f),
+                    localToWorld(-4.2f, 0.6f, -6.0f),
+                    localToWorld(-4.2f, 0.6f + leftDeflY, -7.6f),
+                    localToWorld(-0.8f, 0.1f + leftDeflY, -7.0f)
+                ),
+                Color(0xEEFF7043),
+                Color.White
+            )
+            drawPoly3D(
+                listOf(
+                    localToWorld(0.8f, 0.1f, -5.0f),
+                    localToWorld(4.2f, 0.6f, -6.0f),
+                    localToWorld(4.2f, 0.6f + rightDeflY, -7.6f),
+                    localToWorld(0.8f, 0.1f + rightDeflY, -7.0f)
+                ),
+                Color(0xEE66BB6A),
+                Color.White
+            )
+            drawPoly3D(
+                listOf(
+                    localToWorld(0f, 0.2f, -4.0f),
+                    localToWorld(0f, 2.6f, -6.8f),
+                    localToWorld(0f, 0.2f, -7.0f)
+                ),
+                Color(0xEEFFCA28),
+                Color.White
+            )
+        }
 
-    // Vertical Fin
-    val fin = listOf(
-        localToWorld(0f, 0.2f, -4.0f),
-        localToWorld(0f, 2.6f, -6.8f),
-        localToWorld(0f, 0.2f, -7.0f)
-    )
-    drawPoly3D(fin, Color(0xEEFFCA28), Color.White)
+        FrameType.STANDARD_PLANE -> {
+            // Wing Ailerons (CH2)
+            val ailDefl = ((flight.ch2Pwm - 1500f) / 500f) * 1.2f
+            drawPoly3D(
+                listOf(
+                    localToWorld(-5.2f, 0.2f, -2.4f),
+                    localToWorld(-8.3f, 0.3f, -3.0f),
+                    localToWorld(-8.3f, 0.3f + ailDefl, -4.0f),
+                    localToWorld(-5.2f, 0.2f + ailDefl, -3.4f)
+                ),
+                Color(0xEEFF7043),
+                Color.White
+            )
+            drawPoly3D(
+                listOf(
+                    localToWorld(5.2f, 0.2f, -2.4f),
+                    localToWorld(8.3f, 0.3f, -3.0f),
+                    localToWorld(8.3f, 0.3f - ailDefl, -4.0f),
+                    localToWorld(5.2f, 0.2f - ailDefl, -3.4f)
+                ),
+                Color(0xEEFF7043),
+                Color.White
+            )
+            // Horizontal Elevator (CH3)
+            val elevDefl = ((flight.ch3Pwm - 1500f) / 500f) * 1.4f
+            drawPoly3D(
+                listOf(
+                    localToWorld(-4.0f, 0.2f, -5.5f),
+                    localToWorld(4.0f, 0.2f, -5.5f),
+                    localToWorld(4.0f, 0.2f + elevDefl, -7.4f),
+                    localToWorld(-4.0f, 0.2f + elevDefl, -7.4f)
+                ),
+                Color(0xEE66BB6A),
+                Color.White
+            )
+            // Vertical Rudder (CH4)
+            val rudDefl = ((flight.ch4Pwm - 1500f) / 500f) * 1.4f
+            drawPoly3D(
+                listOf(
+                    localToWorld(0f, 0.2f, -4.5f),
+                    localToWorld(0f, 3.0f, -6.5f),
+                    localToWorld(rudDefl, 2.8f, -7.8f),
+                    localToWorld(rudDefl, 0.2f, -7.5f)
+                ),
+                Color(0xEEFFCA28),
+                Color.White
+            )
+        }
+
+        FrameType.VTAIL_PLANE -> {
+            val ailDefl = ((flight.ch2Pwm - 1500f) / 500f) * 1.2f
+            drawPoly3D(
+                listOf(
+                    localToWorld(-5.2f, 0.2f, -2.4f),
+                    localToWorld(-8.3f, 0.3f, -3.0f),
+                    localToWorld(-8.3f, 0.3f + ailDefl, -4.0f),
+                    localToWorld(-5.2f, 0.2f + ailDefl, -3.4f)
+                ),
+                Color(0xEE4FC3F7),
+                Color.White
+            )
+            drawPoly3D(
+                listOf(
+                    localToWorld(5.2f, 0.2f, -2.4f),
+                    localToWorld(8.3f, 0.3f, -3.0f),
+                    localToWorld(8.3f, 0.3f - ailDefl, -4.0f),
+                    localToWorld(5.2f, 0.2f - ailDefl, -3.4f)
+                ),
+                Color(0xEE4FC3F7),
+                Color.White
+            )
+            // Angled V-Tail Surfaces (CH3 L-VTail, CH4 R-VTail)
+            val lVDefl = ((flight.ch3Pwm - 1500f) / 500f) * 1.3f
+            val rVDefl = ((flight.ch4Pwm - 1500f) / 500f) * 1.3f
+            drawPoly3D(
+                listOf(
+                    localToWorld(-0.4f, 0.2f, -5.0f),
+                    localToWorld(-3.4f, 2.9f, -6.2f),
+                    localToWorld(-3.4f + lVDefl * 0.6f, 2.9f + lVDefl * 0.6f, -7.8f),
+                    localToWorld(-0.4f + lVDefl * 0.6f, 0.2f + lVDefl * 0.6f, -7.0f)
+                ),
+                Color(0xEE66BB6A),
+                Color.White
+            )
+            drawPoly3D(
+                listOf(
+                    localToWorld(0.4f, 0.2f, -5.0f),
+                    localToWorld(3.4f, 2.9f, -6.2f),
+                    localToWorld(3.4f - rVDefl * 0.6f, 2.9f + rVDefl * 0.6f, -7.8f),
+                    localToWorld(0.4f - rVDefl * 0.6f, 0.2f + rVDefl * 0.6f, -7.0f)
+                ),
+                Color(0xEEFFB74D),
+                Color.White
+            )
+        }
+
+        FrameType.QUADROTOR -> Unit
+    }
 }
 
 private fun sampleGridHeight(grid: TerrainGrid, x: Float, z: Float): Float {

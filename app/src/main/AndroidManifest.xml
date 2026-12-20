@@ -7,7 +7,9 @@
 
     <application
         android:allowBackup="true"
-        android:label="MC-01 GCS"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="GS"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity

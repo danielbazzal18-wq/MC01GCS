@@ -78,11 +78,19 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
 
-private const val PREFS_NAME = "mc01_gcs_prefs"
+private const val PREFS_NAME = "gs_app_prefs"
 private const val KEY_OFFLINE_MAP_PATH = "offline_map_path"
 private const val KEY_OFFLINE_DEM_PATH = "offline_dem_path"
 private const val KEY_MAP_LAYER = "map_layer"
 private const val KEY_SAT_PROVIDER = "sat_provider"
+private const val KEY_FRAME_TYPE = "frame_type"
+private const val KEY_AIRCRAFT_NAME = "aircraft_name"
+private const val KEY_LINK_PROFILE = "link_profile"
+private const val KEY_WIFI_HOST = "wifi_host"
+private const val KEY_CELL_4G_HOST = "cell_4g_host"
+private const val KEY_WEBRTC_PORT = "webrtc_port"
+private const val KEY_AUTO_RECONNECT = "auto_reconnect"
+private const val KEY_ALLOW_MIDFLIGHT_VIDEO = "allow_midflight_video"
 
 private enum class MapLayerMode(val label: String) {
     SATELLITE("SAT"),
@@ -151,7 +159,7 @@ private val EsriSatelliteSource: OnlineTileSourceBase = object : OnlineTileSourc
 class MainActivity : ComponentActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var apiClient = PiApiClient("192.168.4.1:8000")
+    private var apiClient = ComputerApiClient("192.168.4.1:8000")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -160,7 +168,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "MC01GCS/0.7 ($packageName)"
+            userAgentValue = "GS/0.8 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -168,7 +176,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    Mc01GcsApp(
+                    GroundStationApp(
                         initialClient = apiClient,
                         mainHandler = mainHandler,
                         onClientReplaced = { apiClient = it }
@@ -193,10 +201,10 @@ private enum class GcsTab(val label: String) {
 }
 
 @Composable
-private fun Mc01GcsApp(
-    initialClient: PiApiClient,
+private fun GroundStationApp(
+    initialClient: ComputerApiClient,
     mainHandler: Handler,
-    onClientReplaced: (PiApiClient) -> Unit
+    onClientReplaced: (ComputerApiClient) -> Unit
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -227,11 +235,20 @@ private fun Mc01GcsApp(
         }
     }
 
-    var apiHost by remember { mutableStateOf("192.168.4.1:8000") }
+    // Airframe & Network Link Profiles
+    var frameType by remember { mutableStateOf(FrameType.fromStored(prefs.getString(KEY_FRAME_TYPE, null))) }
+    var aircraftName by remember { mutableStateOf(prefs.getString(KEY_AIRCRAFT_NAME, "Aircraft-1") ?: "Aircraft-1") }
+    var linkProfile by remember { mutableStateOf(LinkProfile.fromStored(prefs.getString(KEY_LINK_PROFILE, null))) }
+    var wifiHost by remember { mutableStateOf(prefs.getString(KEY_WIFI_HOST, "192.168.4.1:8000") ?: "192.168.4.1:8000") }
+    var cell4gHost by remember { mutableStateOf(prefs.getString(KEY_CELL_4G_HOST, "100.64.0.1:8000") ?: "100.64.0.1:8000") }
+    var webrtcPortText by remember { mutableStateOf(prefs.getString(KEY_WEBRTC_PORT, "8889") ?: "8889") }
+    var autoReconnect by remember { mutableStateOf(prefs.getBoolean(KEY_AUTO_RECONNECT, true)) }
+    var allowMidFlightVideo by remember { mutableStateOf(prefs.getBoolean(KEY_ALLOW_MIDFLIGHT_VIDEO, false)) }
+
     var apiClient by remember { mutableStateOf(initialClient) }
-    var wsConnected by remember { mutableStateOf(false) }
+    var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
     var telemetry by remember { mutableStateOf(TelemetryPacket()) }
-    var statusMessage by remember { mutableStateOf("Disconnected — connect to Orange Pi Wi-Fi") }
+    var statusMessage by remember { mutableStateOf("Disconnected — connect to Computer Wi-Fi or 4G VPN") }
     var selectedTab by remember { mutableStateOf(GcsTab.HUD) }
 
     // Shared mission & map state across tabs
@@ -246,8 +263,37 @@ private fun Mc01GcsApp(
     var lastMapCenter by remember { mutableStateOf(GeoPoint(33.8938, 35.5018)) }
     var lastMapZoom by remember { mutableDoubleStateOf(15.0) }
 
+    val activeHost = if (linkProfile == LinkProfile.WIFI) wifiHost else cell4gHost
+
     fun postStatus(msg: String) {
         mainHandler.post { statusMessage = msg }
+    }
+
+    fun selectFrame(next: FrameType) {
+        frameType = next
+        prefs.edit().putString(KEY_FRAME_TYPE, next.name).apply()
+        postStatus("Frame profile set to ${next.displayName}")
+    }
+
+    fun updateAircraftName(name: String) {
+        aircraftName = name
+        prefs.edit().putString(KEY_AIRCRAFT_NAME, name).apply()
+    }
+
+    fun updateActiveHost(value: String) {
+        if (linkProfile == LinkProfile.WIFI) {
+            wifiHost = value
+            prefs.edit().putString(KEY_WIFI_HOST, value).apply()
+        } else {
+            cell4gHost = value
+            prefs.edit().putString(KEY_CELL_4G_HOST, value).apply()
+        }
+    }
+
+    fun updateWebRtcPort(value: String) {
+        val clean = value.filter(Char::isDigit).take(5)
+        webrtcPortText = clean
+        prefs.edit().putString(KEY_WEBRTC_PORT, clean).apply()
     }
 
     fun selectLayerMode(mode: MapLayerMode) {
@@ -280,32 +326,47 @@ private fun Mc01GcsApp(
             .apply()
     }
 
-    fun reconnect(host: String) {
-        val cleanHost = host.trim().removePrefix("http://").removePrefix("ws://").trimEnd('/')
+    fun reconnect(host: String, profile: LinkProfile = linkProfile) {
+        val cleanHost = host.trim().removePrefix("http://").removePrefix("https://").removePrefix("ws://").trimEnd('/')
         if (cleanHost.isEmpty()) return
         apiClient.disconnectTelemetry()
-        val next = PiApiClient(cleanHost)
+        val next = ComputerApiClient(cleanHost)
         apiClient = next
         onClientReplaced(next)
-        postStatus("Connecting to $cleanHost...")
+        postStatus("Connecting to Computer (${profile.shortLabel}: $cleanHost)...")
         next.connectTelemetry(
+            autoReconnect = autoReconnect,
             onPacket = { pkt -> mainHandler.post { telemetry = pkt } },
-            onStateChange = { connected ->
+            onStateChange = { state ->
                 mainHandler.post {
-                    wsConnected = connected
-                    statusMessage = if (connected) "Connected to $cleanHost" else "Telemetry disconnected"
+                    linkState = state
+                    statusMessage = when (state) {
+                        LinkState.CONNECTED -> "Connected to Computer (${profile.shortLabel}: $cleanHost)"
+                        LinkState.CONNECTING -> "Connecting to $cleanHost..."
+                        LinkState.RECONNECTING -> "Link dropped — auto-reconnecting to $cleanHost..."
+                        LinkState.DISCONNECTED -> "Disconnected from Computer"
+                    }
                 }
             }
         )
     }
 
+    fun switchLinkProfile(nextProfile: LinkProfile) {
+        linkProfile = nextProfile
+        prefs.edit().putString(KEY_LINK_PROFILE, nextProfile.name).apply()
+        val targetHost = if (nextProfile == LinkProfile.WIFI) wifiHost else cell4gHost
+        reconnect(targetHost, nextProfile)
+    }
+
     LaunchedEffect(Unit) {
-        reconnect(apiHost)
+        reconnect(activeHost, linkProfile)
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopStatusBar(
-            wsConnected = wsConnected,
+            linkState = linkState,
+            linkProfile = linkProfile,
+            frameType = frameType,
             telemetry = telemetry,
             onStopAll = {
                 apiClient.stopTests { ok, body ->
@@ -352,14 +413,26 @@ private fun Mc01GcsApp(
         ) {
             when (selectedTab) {
                 GcsTab.HUD -> HudTab(
-                    host = apiHost,
-                    onHostChange = { apiHost = it },
-                    wsConnected = wsConnected,
+                    linkProfile = linkProfile,
+                    onSwitchLinkProfile = ::switchLinkProfile,
+                    host = activeHost,
+                    onHostChange = ::updateActiveHost,
+                    linkState = linkState,
+                    autoReconnect = autoReconnect,
+                    onAutoReconnectChange = { enabled ->
+                        autoReconnect = enabled
+                        prefs.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply()
+                        apiClient.setAutoReconnect(enabled)
+                    },
+                    frameType = frameType,
+                    onSelectFrame = ::selectFrame,
+                    aircraftName = aircraftName,
+                    onAircraftNameChange = ::updateAircraftName,
                     telemetry = telemetry,
-                    onConnect = { reconnect(apiHost) },
+                    onConnect = { reconnect(activeHost, linkProfile) },
                     onDisconnect = {
                         apiClient.disconnectTelemetry()
-                        wsConnected = false
+                        linkState = LinkState.DISCONNECTED
                         postStatus("Disconnected manually")
                     }
                 )
@@ -368,6 +441,8 @@ private fun Mc01GcsApp(
                     apiClient = apiClient,
                     mainHandler = mainHandler,
                     telemetry = telemetry,
+                    frameType = frameType,
+                    aircraftName = aircraftName,
                     waypoints = waypoints,
                     onWaypointsChange = { waypoints = it },
                     mapFileName = mapFileName,
@@ -394,6 +469,7 @@ private fun Mc01GcsApp(
 
                 GcsTab.TESTS -> TestsTab(
                     apiClient = apiClient,
+                    frameType = frameType,
                     armed = telemetry.fc.armed,
                     onStatus = ::postStatus
                 )
@@ -402,6 +478,14 @@ private fun Mc01GcsApp(
                     apiClient = apiClient,
                     mainHandler = mainHandler,
                     telemetry = telemetry,
+                    linkProfile = linkProfile,
+                    allowMidFlightVideo = allowMidFlightVideo,
+                    onAllowMidFlightVideoChange = { enabled ->
+                        allowMidFlightVideo = enabled
+                        prefs.edit().putBoolean(KEY_ALLOW_MIDFLIGHT_VIDEO, enabled).apply()
+                    },
+                    webrtcPortText = webrtcPortText,
+                    onWebRtcPortChange = ::updateWebRtcPort,
                     isTabVisible = true,
                     onStatus = ::postStatus
                 )
@@ -410,6 +494,8 @@ private fun Mc01GcsApp(
                     apiClient = apiClient,
                     mainHandler = mainHandler,
                     telemetry = telemetry,
+                    frameType = frameType,
+                    aircraftName = aircraftName,
                     waypoints = waypoints,
                     offlineMapFile = offlineMapFile,
                     offlineDemFile = offlineDemFile,
@@ -445,51 +531,69 @@ private fun Mc01GcsApp(
 
 @Composable
 private fun TopStatusBar(
-    wsConnected: Boolean,
+    linkState: LinkState,
+    linkProfile: LinkProfile,
+    frameType: FrameType,
     telemetry: TelemetryPacket,
     onStopAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val fc = telemetry.fc
-    val pi = telemetry.pi
+    val comp = telemetry.computer
+    val dotColor = when (linkState) {
+        LinkState.CONNECTED -> Color(0xFF4CAF50)
+        LinkState.CONNECTING, LinkState.RECONNECTING -> Color(0xFFFFA726)
+        LinkState.DISCONNECTED -> Color(0xFFE53935)
+    }
+
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
                     .size(10.dp)
                     .clip(CircleShape)
-                    .background(if (wsConnected) Color(0xFF4CAF50) else Color(0xFFE53935))
+                    .background(dotColor)
             )
-            Text("MC-01 GCS", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text("GS", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+
+            Surface(color = Color(0xFF263238), shape = RoundedCornerShape(6.dp)) {
+                Text(
+                    text = "${frameType.shortLabel} • ${linkProfile.shortLabel}",
+                    color = Color(0xFF80DEEA),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
 
             val armColor = if (fc.armed) Color(0xFFD32F2F) else Color(0xFF2E7D32)
             Surface(color = armColor, shape = CircleShape) {
                 Text(
                     text = if (fc.armed) "ARMED" else "DISARMED",
                     color = Color.White,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp)
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
                 )
             }
 
-            Text("Mode: ${fc.mode}", fontSize = 12.sp)
-            Text("VBAT: ${fmt(fc.vbat, 2)} V", fontSize = 12.sp)
-            Text("GPS: ${fc.sats} sats", fontSize = 12.sp)
-            Text("Stage: ${pi.stage}", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text("Mode: ${fc.mode}", fontSize = 11.sp, maxLines = 1)
+            Text("VBAT: ${fmt(fc.vbat, 2)}V", fontSize = 11.sp, maxLines = 1)
+            Text("GPS: ${fc.sats}", fontSize = 11.sp, maxLines = 1)
+            Text("Stage: ${comp.stage}", fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
 
             Spacer(modifier = Modifier.weight(1f))
 
             Button(
                 onClick = onStopAll,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                 modifier = Modifier.height(28.dp)
             ) {
                 Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(15.dp))
@@ -502,15 +606,23 @@ private fun TopStatusBar(
 
 @Composable
 private fun HudTab(
+    linkProfile: LinkProfile,
+    onSwitchLinkProfile: (LinkProfile) -> Unit,
     host: String,
     onHostChange: (String) -> Unit,
-    wsConnected: Boolean,
+    linkState: LinkState,
+    autoReconnect: Boolean,
+    onAutoReconnectChange: (Boolean) -> Unit,
+    frameType: FrameType,
+    onSelectFrame: (FrameType) -> Unit,
+    aircraftName: String,
+    onAircraftNameChange: (String) -> Unit,
     telemetry: TelemetryPacket,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val fc = telemetry.fc
-    val pi = telemetry.pi
+    val comp = telemetry.computer
 
     Column(
         modifier = Modifier
@@ -518,37 +630,98 @@ private fun HudTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Computer Network Link Card (Local Wi-Fi vs 4G / Tailscale VPN + Auto-Reconnect)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Computer Link", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    LinkProfile.entries.forEach { profile ->
+                        FilterChip(
+                            selected = linkProfile == profile,
+                            onClick = { onSwitchLinkProfile(profile) },
+                            label = { Text(profile.label, fontSize = 11.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text("Auto-Reconnect", fontSize = 11.sp)
+                    Switch(checked = autoReconnect, onCheckedChange = onAutoReconnectChange)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = onHostChange,
+                        label = {
+                            Text(
+                                if (linkProfile == LinkProfile.WIFI) "Computer Wi-Fi Host:Port"
+                                else "Computer 4G / VPN Host:Port"
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(onClick = onConnect) {
+                        Text(if (linkState == LinkState.CONNECTED) "Reconnect" else "Connect")
+                    }
+                    OutlinedButton(
+                        onClick = onDisconnect,
+                        enabled = linkState != LinkState.DISCONNECTED
+                    ) {
+                        Text("Disconnect")
+                    }
+                }
+            }
+        }
+
+        // Universal Airframe Profile Card
         Card(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedTextField(
-                    value = host,
-                    onValueChange = onHostChange,
-                    label = { Text("Orange Pi Host:Port") },
+                    value = aircraftName,
+                    onValueChange = onAircraftNameChange,
+                    label = { Text("Aircraft Name") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.width(155.dp)
                 )
-                Button(onClick = onConnect) {
-                    Text(if (wsConnected) "Reconnect" else "Connect")
-                }
-                OutlinedButton(onClick = onDisconnect, enabled = wsConnected) {
-                    Text("Disconnect")
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Frame Type", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FrameType.entries.forEach { ft ->
+                            FilterChip(
+                                selected = frameType == ft,
+                                onClick = { onSelectFrame(ft) },
+                                label = { Text(ft.displayName, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.height(30.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
 
+        // Telemetry Cards (Flight Controller & Onboard Computer)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Card(modifier = Modifier.weight(1f)) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("CoreWing F405 (FC)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Flight Controller (FC)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
                     MetricRow("FC Link", if (fc.connected) "Online" else "Offline")
                     MetricRow("Armed", if (fc.armed) "YES" else "No")
@@ -563,14 +736,15 @@ private fun HudTab(
 
             Card(modifier = Modifier.weight(1f)) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Orange Pi Zero 3W", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Onboard Computer", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
-                    MetricRow("Active Stage", pi.stage)
-                    MetricRow("CPU Temp", "${fmt(pi.cpu_temp, 1)} °C")
-                    MetricRow("Free Storage", "${pi.storage_free_mb} MB")
-                    MetricRow("Stage 1 Match Conf", fmt(pi.stage1_match_conf, 2))
-                    MetricRow("Stage 2 FPS", fmt(pi.stage2_fps, 1))
-                    MetricRow("Active Model", pi.active_model.ifEmpty { "None" })
+                    MetricRow("Link Status", "${linkState.name} (${linkProfile.shortLabel})")
+                    MetricRow("Active Stage", comp.stage)
+                    MetricRow("CPU Temp", "${fmt(comp.cpu_temp, 1)} °C")
+                    MetricRow("Free Storage", "${comp.storage_free_mb} MB")
+                    MetricRow("Stage 1 Match Conf", fmt(comp.stage1_match_conf, 2))
+                    MetricRow("Stage 2 FPS", fmt(comp.stage2_fps, 1))
+                    MetricRow("Active Model", comp.active_model.ifEmpty { "None" })
                 }
             }
         }
@@ -587,9 +761,11 @@ private fun MetricRow(label: String, value: String) {
 
 @Composable
 private fun MapTab(
-    apiClient: PiApiClient,
+    apiClient: ComputerApiClient,
     mainHandler: Handler,
     telemetry: TelemetryPacket,
+    frameType: FrameType,
+    aircraftName: String,
     waypoints: List<Waypoint>,
     onWaypointsChange: (List<Waypoint>) -> Unit,
     mapFileName: String,
@@ -659,7 +835,6 @@ private fun MapTab(
         var east = max(bb.lonEast, centerLon + degLon)
         var west = min(bb.lonWest, centerLon - degLon)
 
-        // Automatically include all placed waypoints + 300 m margin
         val wpMarginLat = 0.30 / 111.32
         val wpMarginLon = 0.30 / (111.32 * cos(Math.toRadians(centerLat)).coerceAtLeast(0.15))
         for (wp in latestWaypoints) {
@@ -850,7 +1025,6 @@ private fun MapTab(
         )
     }
 
-    // Full-screen Map container with strict native + Compose clipping and expandable side drawer
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -965,7 +1139,7 @@ private fun MapTab(
 
                                     val curZoom = mapView.zoomLevelDouble
                                     val targetZoom = curZoom.coerceIn(info.minZoom.toDouble(), allowMaxZoom)
-                                    if (pendingRecenterToOffline || curZoom < info.minZoom || curZoom > info.maxZoom) {
+                                    if (pendingRecenterToOffline || curZoom < info.minZoom || curZoom > allowMaxZoom) {
                                         mapView.controller.setZoom(targetZoom)
                                     }
                                     if (pendingRecenterToOffline) {
@@ -984,7 +1158,6 @@ private fun MapTab(
                 mapView.overlays.clear()
                 if (tapOverlay != null) mapView.overlays.add(tapOverlay)
 
-                // Draw saved offline area footprint box so user always knows coverage bounds
                 offlineCoverageBounds?.let { b ->
                     val boxLine = Polyline().apply {
                         setPoints(
@@ -1027,7 +1200,7 @@ private fun MapTab(
                 if (telemetry.fc.gps_fix >= 2 && (telemetry.fc.lat != 0.0 || telemetry.fc.lon != 0.0)) {
                     val plane = Marker(mapView).apply {
                         position = GeoPoint(telemetry.fc.lat, telemetry.fc.lon)
-                        title = "MC-01 (${fmt(telemetry.fc.baro_alt, 1)}m)"
+                        title = "${aircraftName.ifBlank { "Aircraft" }} (${fmt(telemetry.fc.baro_alt, 1)}m)"
                         rotation = (-telemetry.fc.yaw).toFloat()
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                     }
@@ -1048,7 +1221,7 @@ private fun MapTab(
             }
         }
 
-        // Top-Left Floating Layer Switcher (SAT / STREET / OFFLINE) + Save Radius Area
+        // Top-Left Floating Layer Switcher + Save Radius
         Surface(
             color = Color(0xD9121212),
             shape = RoundedCornerShape(10.dp),
@@ -1102,7 +1275,7 @@ private fun MapTab(
             }
         }
 
-        // Bottom-Left Recenter FAB + Quick Undo when side panel is collapsed
+        // Bottom-Left Recenter FAB + Quick Undo
         Row(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -1148,7 +1321,7 @@ private fun MapTab(
             }
         }
 
-        // Top-Right Floating Expand Button (shown when side panel is collapsed)
+        // Top-Right Floating Expand Button
         if (!isSidePanelOpen) {
             Surface(
                 color = Color(0xE61A202C),
@@ -1190,7 +1363,7 @@ private fun MapTab(
             }
         }
 
-        // Expandable Right-Side Overlay Panel (Waypoints + Map/DEM/Pi Settings)
+        // Expandable Right-Side Overlay Panel
         AnimatedVisibility(
             visible = isSidePanelOpen,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
@@ -1337,6 +1510,8 @@ private fun MapTab(
                                 onClick = {
                                     val alt = cruiseAltText.toIntOrNull() ?: 80
                                     val payload = MissionPayload(
+                                        aircraft_name = aircraftName.ifBlank { "Aircraft-1" },
+                                        frame_type = frameType.name,
                                         map_file = mapFileName.trim(),
                                         dem_file = demFileName.trim(),
                                         sync_to_fc = syncToFc,
@@ -1344,7 +1519,7 @@ private fun MapTab(
                                         waypoints = waypoints
                                     )
                                     apiClient.postMission(payload) { ok, body ->
-                                        onStatus(if (ok) "Mission uploaded (${waypoints.size} WPs)" else "Upload error: $body")
+                                        onStatus(if (ok) "Mission uploaded to Computer (${waypoints.size} WPs)" else "Upload error: $body")
                                     }
                                 },
                                 enabled = waypoints.isNotEmpty(),
@@ -1442,36 +1617,36 @@ private fun MapTab(
                             }
 
                             HorizontalDivider()
-                            Text("Transfer to Pi / Downloads", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Text("Transfer to Computer / Downloads", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
 
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Button(
                                     onClick = {
                                         val f = offlineMapFile ?: return@Button
-                                        onStatus("Uploading ${f.name} to Orange Pi...")
+                                        onStatus("Uploading ${f.name} to Computer...")
                                         apiClient.uploadMapFile(f, "satellite") { ok, body ->
-                                            onStatus(if (ok) "Map uploaded to Pi: ${f.name}" else "Map upload failed: $body")
+                                            onStatus(if (ok) "Map uploaded to Computer: ${f.name}" else "Map upload failed: $body")
                                         }
                                     },
                                     enabled = offlineMapFile != null,
                                     modifier = Modifier.weight(1f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Sat → Pi", fontSize = 11.sp, maxLines = 1)
+                                    Text("Sat → Computer", fontSize = 10.sp, maxLines = 1)
                                 }
                                 Button(
                                     onClick = {
                                         val f = offlineDemFile ?: return@Button
-                                        onStatus("Uploading ${f.name} to Orange Pi...")
+                                        onStatus("Uploading ${f.name} to Computer...")
                                         apiClient.uploadMapFile(f, "dem") { ok, body ->
-                                            onStatus(if (ok) "DEM uploaded to Pi: ${f.name}" else "DEM upload failed: $body")
+                                            onStatus(if (ok) "DEM uploaded to Computer: ${f.name}" else "DEM upload failed: $body")
                                         }
                                     },
                                     enabled = offlineDemFile != null,
                                     modifier = Modifier.weight(1f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("DEM → Pi", fontSize = 11.sp, maxLines = 1)
+                                    Text("DEM → Computer", fontSize = 10.sp, maxLines = 1)
                                 }
                             }
 
@@ -1485,7 +1660,7 @@ private fun MapTab(
                                         if (exportFileToDownloads(context, f)) exported.add(f.name)
                                     }
                                     onStatus(
-                                        if (exported.isNotEmpty()) "Exported to Download/MC01GCS: ${exported.joinToString()}"
+                                        if (exported.isNotEmpty()) "Exported to Download/GS: ${exported.joinToString()}"
                                         else "Save a Satellite or DEM area first"
                                     )
                                 },
@@ -1511,19 +1686,19 @@ private fun MapTab(
                             OutlinedTextField(
                                 value = mapFileName,
                                 onValueChange = onMapFileNameChange,
-                                label = { Text("Pi Map File (.mbtiles)") },
+                                label = { Text("Computer Map File (.mbtiles)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
                                 value = demFileName,
                                 onValueChange = onDemFileNameChange,
-                                label = { Text("Pi DEM File (.mbtiles)") },
+                                label = { Text("Computer DEM File (.mbtiles)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Sync waypoints to CoreWing FC", fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                Text("Sync waypoints to Flight Controller", fontSize = 12.sp, modifier = Modifier.weight(1f))
                                 Switch(checked = syncToFc, onCheckedChange = { syncToFc = it })
                             }
                         }
@@ -1536,7 +1711,8 @@ private fun MapTab(
 
 @Composable
 private fun TestsTab(
-    apiClient: PiApiClient,
+    apiClient: ComputerApiClient,
+    frameType: FrameType,
     armed: Boolean,
     onStatus: (String) -> Unit
 ) {
@@ -1545,14 +1721,15 @@ private fun TestsTab(
     var servoDurationMs by remember { mutableFloatStateOf(1000f) }
 
     var propRemovedConfirmed by remember { mutableStateOf(false) }
+    var selectedMotorIndex by remember { mutableIntStateOf(0) } // 0 = Main/All, 1..4 = Quad M1..M4
     var motorThrottlePct by remember { mutableFloatStateOf(10f) }
     var motorDurationMs by remember { mutableFloatStateOf(1500f) }
 
     val channelMeta = listOf(
-        Pair(2, "CH2 L-Elev"),
-        Pair(3, "CH3 R-Elev"),
-        Pair(4, "CH4 L-Flap"),
-        Pair(5, "CH5 R-Flap")
+        Pair(2, "CH2 ${frameType.ch2Label}"),
+        Pair(3, "CH3 ${frameType.ch3Label}"),
+        Pair(4, "CH4 ${frameType.ch4Label}"),
+        Pair(5, "CH5 ${frameType.ch5Label}")
     )
 
     Column(
@@ -1579,7 +1756,7 @@ private fun TestsTab(
         ) {
             Card(modifier = Modifier.weight(1f)) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Servo Test (2 Elevons + 2 Future Flaps)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("Servo Test (${frameType.displayName})", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         channelMeta.forEach { (ch, label) ->
                             FilterChip(
@@ -1646,18 +1823,32 @@ private fun TestsTab(
 
             Card(modifier = Modifier.weight(1f)) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Rear Motor Test (Capped ≤ 20%)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(30.dp)) {
+                    Text(frameType.motorCardTitle, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(28.dp)) {
                         Checkbox(
                             checked = propRemovedConfirmed,
                             onCheckedChange = { propRemovedConfirmed = it },
                             enabled = !armed
                         )
                         Text(
-                            "Propeller removed & tail secured",
+                            "Propeller(s) removed & frame secured",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFFFB74D)
                         )
+                    }
+
+                    if (frameType.isMultirotor) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(Pair(0, "ALL"), Pair(1, "M1"), Pair(2, "M2"), Pair(3, "M3"), Pair(4, "M4")).forEach { (idx, lbl) ->
+                                FilterChip(
+                                    selected = selectedMotorIndex == idx,
+                                    onClick = { selectedMotorIndex = idx },
+                                    label = { Text(lbl, fontSize = 10.sp) },
+                                    enabled = !armed,
+                                    modifier = Modifier.height(26.dp)
+                                )
+                            }
+                        }
                     }
 
                     Text("Throttle: ${motorThrottlePct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
@@ -1666,7 +1857,7 @@ private fun TestsTab(
                         onValueChange = { motorThrottlePct = it },
                         valueRange = 0f..20f,
                         enabled = !armed,
-                        modifier = Modifier.height(34.dp)
+                        modifier = Modifier.height(32.dp)
                     )
 
                     Text("Duration: ${motorDurationMs.roundToInt()} ms", style = MaterialTheme.typography.bodySmall)
@@ -1675,18 +1866,21 @@ private fun TestsTab(
                         onValueChange = { motorDurationMs = it },
                         valueRange = 200f..3000f,
                         enabled = !armed,
-                        modifier = Modifier.height(34.dp)
+                        modifier = Modifier.height(32.dp)
                     )
 
                     Spacer(Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
+                                val motorIdx = if (frameType.isMultirotor) selectedMotorIndex else 0
                                 apiClient.testMotor(
                                     throttlePct = motorThrottlePct.roundToInt(),
-                                    durationMs = motorDurationMs.roundToInt()
+                                    durationMs = motorDurationMs.roundToInt(),
+                                    motorIndex = motorIdx
                                 ) { ok, body ->
-                                    onStatus(if (ok) "Motor test sent (${motorThrottlePct.roundToInt()}%)" else "Motor error: $body")
+                                    val mTag = if (motorIdx == 0) "Motor" else "M$motorIdx"
+                                    onStatus(if (ok) "$mTag test sent (${motorThrottlePct.roundToInt()}%)" else "Motor error: $body")
                                 }
                             },
                             enabled = !armed && propRemovedConfirmed,
@@ -1716,9 +1910,14 @@ private fun TestsTab(
 
 @Composable
 private fun VisionStage2Tab(
-    apiClient: PiApiClient,
+    apiClient: ComputerApiClient,
     mainHandler: Handler,
     telemetry: TelemetryPacket,
+    linkProfile: LinkProfile,
+    allowMidFlightVideo: Boolean,
+    onAllowMidFlightVideoChange: (Boolean) -> Unit,
+    webrtcPortText: String,
+    onWebRtcPortChange: (String) -> Unit,
     isTabVisible: Boolean,
     onStatus: (String) -> Unit
 ) {
@@ -1727,6 +1926,11 @@ private fun VisionStage2Tab(
     var selectedCam by remember { mutableStateOf("down") }
     var overlayEnabled by remember { mutableStateOf(true) }
     var streamEnabled by remember { mutableStateOf(true) }
+    var streamProfile by remember(linkProfile) {
+        mutableStateOf(
+            if (linkProfile == LinkProfile.CELL_4G) VideoStreamProfile.CELL_4G_LOW else VideoStreamProfile.GROUND_HD
+        )
+    }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var loadedStreamKey by remember { mutableStateOf("") }
 
@@ -1770,37 +1974,79 @@ private fun VisionStage2Tab(
         }
     }
 
-    val activeStreamUrl = if (isTabVisible && streamEnabled && !telemetry.fc.armed) {
-        apiClient.videoFeedUrl(selectedCam, overlayEnabled)
+    val streamAllowedNow = !telemetry.fc.armed || allowMidFlightVideo
+    val webrtcPort = webrtcPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 8889
+    val activeStreamUrl = if (isTabVisible && streamEnabled && streamAllowedNow) {
+        if (streamProfile == VideoStreamProfile.WEBRTC) {
+            apiClient.webRtcPlayerUrl(selectedCam, webrtcPort)
+        } else {
+            apiClient.videoFeedUrl(
+                cam = selectedCam,
+                overlay = overlayEnabled,
+                quality = streamProfile.queryParam,
+                allowArmed = allowMidFlightVideo
+            )
+        }
     } else {
         null
     }
 
     Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Card(modifier = Modifier.weight(1.1f).fillMaxHeight()) {
-            Column(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Left: Live Camera Preview (Ground MJPEG / 4G Low-BW MJPEG / 4G WebRTC)
+        Card(modifier = Modifier.weight(1.15f).fillMaxHeight()) {
+            Column(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     FilterChip(
                         selected = selectedCam == "down",
                         onClick = { selectedCam = "down" },
-                        label = { Text("Down (S1)") }
+                        label = { Text("Down (S1)", fontSize = 10.sp) },
+                        modifier = Modifier.height(28.dp)
                     )
                     FilterChip(
                         selected = selectedCam == "front",
                         onClick = { selectedCam = "front" },
-                        label = { Text("Front (S2)") }
+                        label = { Text("Front (S2)", fontSize = 10.sp) },
+                        modifier = Modifier.height(28.dp)
                     )
                     Spacer(Modifier.weight(1f))
-                    Text("Overlay", fontSize = 11.sp)
+                    Text("Overlay", fontSize = 10.sp)
                     Switch(checked = overlayEnabled, onCheckedChange = { overlayEnabled = it })
-                    Text("Live", fontSize = 11.sp)
+                    Text("Live", fontSize = 10.sp)
                     Switch(
-                        checked = streamEnabled && !telemetry.fc.armed,
+                        checked = streamEnabled && streamAllowedNow,
                         onCheckedChange = { streamEnabled = it },
-                        enabled = !telemetry.fc.armed
+                        enabled = streamAllowedNow
+                    )
+                }
+
+                // 4G / WebRTC Stream Preset & Mid-Flight Video Bar
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    VideoStreamProfile.entries.forEach { prof ->
+                        FilterChip(
+                            selected = streamProfile == prof,
+                            onClick = {
+                                streamProfile = prof
+                                onStatus("Video profile: ${prof.label}")
+                            },
+                            label = { Text(prof.label, fontSize = 10.sp, maxLines = 1) },
+                            modifier = Modifier.height(26.dp)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text("In-Flight", fontSize = 10.sp, color = if (allowMidFlightVideo) Color(0xFFFFB74D) else MaterialTheme.colorScheme.onSurfaceVariant)
+                    Switch(
+                        checked = allowMidFlightVideo,
+                        onCheckedChange = { enabled ->
+                            onAllowMidFlightVideoChange(enabled)
+                            onStatus(if (enabled) "Mid-flight 4G video streaming ENABLED" else "Video auto-pauses when armed")
+                        }
                     )
                 }
 
@@ -1815,20 +2061,25 @@ private fun VisionStage2Tab(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             WebView(ctx).apply {
-                                settings.javaScriptEnabled = false
                                 settings.loadWithOverviewMode = true
                                 settings.useWideViewPort = true
+                                settings.mediaPlaybackRequiresUserGesture = false
                                 setBackgroundColor(AndroidColor.BLACK)
                                 webViewRef = this
                             }
                         },
                         update = { view ->
-                            val targetKey = activeStreamUrl ?: "BLANK"
+                            val isWebRtc = streamProfile == VideoStreamProfile.WEBRTC
+                            view.settings.javaScriptEnabled = isWebRtc
+                            view.settings.domStorageEnabled = isWebRtc
+                            val targetKey = "${streamProfile.name}:${activeStreamUrl ?: "BLANK"}"
                             if (targetKey != loadedStreamKey) {
                                 loadedStreamKey = targetKey
                                 if (activeStreamUrl == null) {
                                     view.stopLoading()
                                     view.loadUrl("about:blank")
+                                } else if (isWebRtc) {
+                                    view.loadUrl(activeStreamUrl)
                                 } else {
                                     val html = "<html><body style='margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100vh;'><img src='$activeStreamUrl' style='max-width:100%;max-height:100%;object-fit:contain;' /></body></html>"
                                     view.loadDataWithBaseURL(apiClient.baseUrl(), html, "text/html", "utf-8", null)
@@ -1837,10 +2088,25 @@ private fun VisionStage2Tab(
                         }
                     )
 
-                    if (telemetry.fc.armed) {
+                    if (telemetry.fc.armed && allowMidFlightVideo && streamEnabled) {
+                        Surface(
+                            color = Color(0xCCBF360C),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                        ) {
+                            Text(
+                                text = "LIVE IN FLIGHT • ${streamProfile.label}",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    } else if (telemetry.fc.armed && !allowMidFlightVideo) {
                         Text(
-                            "Preview auto-disabled while ARMED",
+                            "Preview paused while ARMED (enable In-Flight for 4G stream)",
                             color = Color.White,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     } else if (!streamEnabled) {
@@ -1858,6 +2124,7 @@ private fun VisionStage2Tab(
             }
         }
 
+        // Right: Stage 2 Model Upload + Vision Config
         Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
             Column(
                 modifier = Modifier
@@ -1866,9 +2133,20 @@ private fun VisionStage2Tab(
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (streamProfile == VideoStreamProfile.WEBRTC) {
+                    OutlinedTextField(
+                        value = webrtcPortText,
+                        onValueChange = onWebRtcPortChange,
+                        label = { Text("WebRTC / MediaMTX Port (default 8889)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
                 Text("Stage 2 Model Upload", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Text(
-                    "Active on Pi: ${telemetry.pi.active_model.ifEmpty { "None" }}",
+                    "Active on Computer: ${telemetry.computer.active_model.ifEmpty { "None" }}",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1893,7 +2171,7 @@ private fun VisionStage2Tab(
                         onStatus("Uploading & validating ${model.name}...")
                         apiClient.uploadStage2Model(model, pickedLabelsFile) { ok, body ->
                             mainHandler.post { uploadResult = body }
-                            onStatus(if (ok) "Model validated & active" else "Validation failed: $body")
+                            onStatus(if (ok) "Model validated & active on Computer" else "Validation failed: $body")
                         }
                     },
                     enabled = pickedModelFile != null,
@@ -1989,7 +2267,7 @@ private fun VisionStage2Tab(
                             )
                         )
                         apiClient.updateVisionConfig(cfg) { ok, body ->
-                            onStatus(if (ok) "Vision config applied" else "Config error: $body")
+                            onStatus(if (ok) "Vision config applied to Computer" else "Config error: $body")
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -2233,11 +2511,6 @@ private fun downloadSatelliteAreaToMbTilesAsync(
         var createdNewFile: File? = null
         val pool = Executors.newFixedThreadPool(4)
         try {
-            // Tiered zoom pyramid so outer radius never starves high-zoom detail:
-            //   Z13-Z15: full outer radius (wide panning, zero blank edges)
-            //   Z16-Z17: core flight zone (~1.4 km radius + 350 m around every waypoint)
-            //   Z18:     high-detail core (~700 m radius + visible screen + 250 m around waypoints)
-            //   Z19:     ultra-detail core (~320 m radius + 120 m around waypoints, Google Sat only)
             val tileSet = LinkedHashSet<Triple<Int, Int, Int>>()
 
             // Tier 1: Wide regional context (Z13-Z15)
@@ -2251,7 +2524,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                 addTilesForBounds(tileSet, boundsAroundPoint(wp.lat, wp.lon, 0.35), 16, 17, maxAddLimit = 80)
             }
 
-            // Tier 3: High-detail Z18 (Google Sat only; Esri caps at Z17)
+            // Tier 3 & 4: High-detail Z18 + Ultra-detail Z19 (Google Sat only)
             if (provider == SatelliteProvider.GOOGLE) {
                 val z18Bounds = boundsAroundPoint(centerLat, centerLon, 0.70)
                 addTilesForBounds(tileSet, z18Bounds, 18, 18, maxAddLimit = 350)
@@ -2260,7 +2533,6 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                     addTilesForBounds(tileSet, boundsAroundPoint(wp.lat, wp.lon, 0.22), 18, 18, maxAddLimit = 64)
                 }
 
-                // Tier 4: Ultra-detail Z19 around launch/center & waypoints (budget-guarded)
                 if (tileSet.size < 1050) {
                     val z19Bounds = boundsAroundPoint(centerLat, centerLon, 0.32)
                     addTilesForBounds(tileSet, z19Bounds, 19, 19, maxAddLimit = 240)
@@ -2319,7 +2591,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "MC01GCS/0.7")
+                            .header("User-Agent", "GS/0.8")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -2448,7 +2720,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "MC01GCS/0.7")
+                            .header("User-Agent", "GS/0.8")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -2519,7 +2791,7 @@ private fun exportFileToDownloads(context: Context, source: File): Boolean {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, source.name)
                 put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MC01GCS")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/GS")
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)

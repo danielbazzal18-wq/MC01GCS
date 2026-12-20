@@ -1,5 +1,7 @@
 package com.mc01.gcs.api
 
+import android.os.Handler
+import android.os.Looper
 import com.google.gson.Gson
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -8,51 +10,130 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
-class PiApiClient(private var host: String = "192.168.4.1:8000") {
+class ComputerApiClient(private var host: String = "192.168.4.1:8000") {
 
     private val gson = Gson()
     private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
+        .pingInterval(10, TimeUnit.SECONDS)
         .build()
 
     private var ws: WebSocket? = null
+    private val wsGeneration = AtomicInteger(0)
+    private val manuallyClosed = AtomicBoolean(false)
+    private var autoReconnectEnabled = true
+    private var reconnectRunnable: Runnable? = null
 
-    fun baseUrl() = "http://$host"
-    fun videoFeedUrl(cam: String, overlay: Boolean = true) =
-        "${baseUrl()}/video_feed?cam=$cam&overlay=$overlay"
+    fun currentHost(): String = host
+    fun baseUrl(): String = "http://$host"
+
+    fun hostWithoutPort(): String {
+        val clean = host.trim().removePrefix("http://").removePrefix("https://").removePrefix("ws://").trimEnd('/')
+        val slashIdx = clean.indexOf('/')
+        val authority = if (slashIdx >= 0) clean.substring(0, slashIdx) else clean
+        val colonIdx = authority.lastIndexOf(':')
+        return if (colonIdx > 0) authority.substring(0, colonIdx) else authority
+    }
+
+    fun videoFeedUrl(
+        cam: String,
+        overlay: Boolean = true,
+        quality: String = "ground",
+        allowArmed: Boolean = false
+    ): String = "${baseUrl()}/video_feed?cam=$cam&overlay=$overlay&quality=$quality&allow_armed=$allowArmed"
+
+    fun webRtcPlayerUrl(cam: String, webrtcPort: Int = 8889): String =
+        "http://${hostWithoutPort()}:$webrtcPort/$cam"
+
+    fun setAutoReconnect(enabled: Boolean) {
+        autoReconnectEnabled = enabled
+        if (!enabled) {
+            cancelScheduledReconnect()
+        }
+    }
 
     fun connectTelemetry(
+        autoReconnect: Boolean = true,
         onPacket: (TelemetryPacket) -> Unit,
-        onStateChange: (Boolean) -> Unit
+        onStateChange: (LinkState) -> Unit
     ) {
+        autoReconnectEnabled = autoReconnect
+        manuallyClosed.set(false)
+        cancelScheduledReconnect()
+        openWebSocketInternal(isRetry = false, onPacket = onPacket, onStateChange = onStateChange)
+    }
+
+    private fun openWebSocketInternal(
+        isRetry: Boolean,
+        onPacket: (TelemetryPacket) -> Unit,
+        onStateChange: (LinkState) -> Unit
+    ) {
+        val gen = wsGeneration.incrementAndGet()
         ws?.cancel()
+        onStateChange(if (isRetry) LinkState.RECONNECTING else LinkState.CONNECTING)
+
         val request = Request.Builder().url("ws://$host/ws/telemetry").build()
         ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                onStateChange(true)
+                if (gen != wsGeneration.get()) return
+                onStateChange(LinkState.CONNECTED)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (gen != wsGeneration.get()) return
                 runCatching { gson.fromJson(text, TelemetryPacket::class.java) }
                     .onSuccess(onPacket)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                onStateChange(false)
+                if (gen != wsGeneration.get()) return
+                handleDisconnect(onPacket, onStateChange)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                onStateChange(false)
+                if (gen != wsGeneration.get()) return
+                handleDisconnect(onPacket, onStateChange)
             }
         })
     }
 
+    private fun handleDisconnect(
+        onPacket: (TelemetryPacket) -> Unit,
+        onStateChange: (LinkState) -> Unit
+    ) {
+        if (!manuallyClosed.get() && autoReconnectEnabled) {
+            onStateChange(LinkState.RECONNECTING)
+            cancelScheduledReconnect()
+            val task = Runnable {
+                if (!manuallyClosed.get() && autoReconnectEnabled) {
+                    openWebSocketInternal(isRetry = true, onPacket = onPacket, onStateChange = onStateChange)
+                }
+            }
+            reconnectRunnable = task
+            mainHandler.postDelayed(task, 2500L)
+        } else {
+            onStateChange(LinkState.DISCONNECTED)
+        }
+    }
+
+    private fun cancelScheduledReconnect() {
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+
     fun disconnectTelemetry() {
-        ws?.close(1000, "App closed")
+        manuallyClosed.set(true)
+        wsGeneration.incrementAndGet()
+        cancelScheduledReconnect()
+        ws?.close(1000, "Disconnected")
+        ws?.cancel()
         ws = null
     }
 
@@ -86,10 +167,23 @@ class PiApiClient(private var host: String = "192.168.4.1:8000") {
         postJson("/test/servo/center", emptyMap<String, Any>(), onResult)
     }
 
-    fun testMotor(throttlePct: Int, durationMs: Int = 2000, onResult: (Boolean, String) -> Unit) {
+    fun testMotor(
+        throttlePct: Int,
+        durationMs: Int = 2000,
+        motorIndex: Int = 0,
+        onResult: (Boolean, String) -> Unit
+    ) {
         val safeThrottle = throttlePct.coerceIn(0, 20)
         val safeDuration = durationMs.coerceIn(200, 3000)
-        postJson("/test/motor", mapOf("throttle_pct" to safeThrottle, "duration_ms" to safeDuration), onResult)
+        postJson(
+            "/test/motor",
+            mapOf(
+                "throttle_pct" to safeThrottle,
+                "duration_ms" to safeDuration,
+                "motor_index" to motorIndex.coerceIn(0, 4)
+            ),
+            onResult
+        )
     }
 
     fun stopTests(onResult: (Boolean, String) -> Unit) {

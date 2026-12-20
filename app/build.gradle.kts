@@ -12,8 +12,8 @@ android {
         applicationId = "com.mc01.gcs"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.7"
+        versionCode = 8
+        versionName = "0.8"
     }
 
     compileOptions {
@@ -36,7 +36,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Networking (REST, WebSocket, Multipart Upload, MJPEG, Offline Satellite & DEM Downloader)
+    // Networking (REST, Auto-Reconnect WebSocket, Multipart Upload, MJPEG/4G, Offline Sat & DEM)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
 
