@@ -141,6 +141,10 @@ class ComputerApiClient(private var host: String = "192.168.4.1:8000") {
         postJson("/mission", mission, onResult)
     }
 
+    fun postWeatherAdjustments(payload: WeatherAdjustmentPayload, onResult: (Boolean, String) -> Unit) {
+        postJson("/weather/adjust", payload, onResult)
+    }
+
     fun uploadMapFile(file: File, mapType: String, onResult: (Boolean, String) -> Unit) {
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("type", mapType)

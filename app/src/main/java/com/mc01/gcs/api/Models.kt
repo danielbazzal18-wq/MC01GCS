@@ -10,7 +10,9 @@ enum class FrameType(
     val ch4Label: String,
     val ch5Label: String,
     val motorCardTitle: String,
-    val isMultirotor: Boolean
+    val isMultirotor: Boolean,
+    val maxSafeGustKmh: Double,
+    val baseCruiseMs: Double
 ) {
     FLYING_WING(
         displayName = "Flying Wing",
@@ -20,7 +22,9 @@ enum class FrameType(
         ch4Label = "L-Flap",
         ch5Label = "R-Flap",
         motorCardTitle = "Motor Test (Capped ≤ 20%)",
-        isMultirotor = false
+        isMultirotor = false,
+        maxSafeGustKmh = 45.0,
+        baseCruiseMs = 18.0
     ),
     STANDARD_PLANE(
         displayName = "Standard Plane",
@@ -30,7 +34,9 @@ enum class FrameType(
         ch4Label = "Rudder",
         ch5Label = "Flaps",
         motorCardTitle = "Motor Test (Capped ≤ 20%)",
-        isMultirotor = false
+        isMultirotor = false,
+        maxSafeGustKmh = 48.0,
+        baseCruiseMs = 18.0
     ),
     VTAIL_PLANE(
         displayName = "V-Tail Plane",
@@ -40,7 +46,9 @@ enum class FrameType(
         ch4Label = "R-VTail",
         ch5Label = "Flaps",
         motorCardTitle = "Motor Test (Capped ≤ 20%)",
-        isMultirotor = false
+        isMultirotor = false,
+        maxSafeGustKmh = 46.0,
+        baseCruiseMs = 18.0
     ),
     QUADROTOR(
         displayName = "Quadrotor",
@@ -50,7 +58,9 @@ enum class FrameType(
         ch4Label = "Aux3 / Drop",
         ch5Label = "Aux4",
         motorCardTitle = "Quad Motor Test (Capped ≤ 20%)",
-        isMultirotor = true
+        isMultirotor = true,
+        maxSafeGustKmh = 38.0,
+        baseCruiseMs = 12.0
     );
 
     companion object {
@@ -81,6 +91,41 @@ enum class LinkState {
     CONNECTED,
     RECONNECTING
 }
+
+data class FlightWeather(
+    val windSpeedKmh: Double = 22.0,
+    val windGustKmh: Double = 32.0,
+    val windFromDeg: Double = 290.0,
+    val tempC: Double = 18.5,
+    val pressureHpa: Double = 1011.0,
+    val cloudCoverPct: Int = 42,
+    val weatherCode: Int = 2,
+    val turbulenceLevel: String = "LIGHT",
+    val source: String = "Default",
+    val fetchedAt: String = ""
+)
+
+data class WeatherAdjustmentPayload(
+    val enabled: Boolean = true,
+    val wind_speed_kmh: Double = 22.0,
+    val wind_gust_kmh: Double = 32.0,
+    val wind_from_deg: Double = 290.0,
+    val temp_c: Double = 18.5,
+    val pressure_hpa: Double = 1011.0,
+    val density_alt_delta_m: Int = 0,
+    val turbulence: String = "LIGHT",
+    val hazard_index: String = "LOW",
+    val track_heading_deg: Double = 90.0,
+    val crosswind_kmh: Double = 0.0,
+    val headwind_kmh: Double = 0.0,
+    val recommended_crab_deg: Double = 0.0,
+    val target_airspeed_ms: Double = 18.0,
+    val gust_margin_ms: Double = 0.0,
+    val autopilot_gain_mode: String = "NORMAL",
+    val motor_power_comp_pct: Double = 0.0,
+    val gust_failsafe_limit_kmh: Double = 45.0,
+    val failsafe_action: String = "NORMAL"
+)
 
 data class TelemetryPacket(
     val ts: Double = 0.0,
@@ -129,7 +174,8 @@ data class MissionPayload(
     val dem_file: String,
     val sync_to_fc: Boolean = true,
     val cruise_alt_m: Int = 80,
-    val waypoints: List<Waypoint>
+    val waypoints: List<Waypoint>,
+    val weather_adjustments: WeatherAdjustmentPayload? = null
 )
 
 data class VisionConfig(

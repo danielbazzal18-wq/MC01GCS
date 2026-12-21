@@ -29,6 +29,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -91,6 +92,8 @@ private const val KEY_CELL_4G_HOST = "cell_4g_host"
 private const val KEY_WEBRTC_PORT = "webrtc_port"
 private const val KEY_AUTO_RECONNECT = "auto_reconnect"
 private const val KEY_ALLOW_MIDFLIGHT_VIDEO = "allow_midflight_video"
+private const val KEY_SKY_THEME = "sky_theme_enabled"
+private const val KEY_WEATHER_AUTO_ADJUST = "weather_auto_adjust"
 
 private enum class MapLayerMode(val label: String) {
     SATELLITE("SAT"),
@@ -168,14 +171,17 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.8 ($packageName)"
+            userAgentValue = "GS/0.9 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            MaterialTheme(colorScheme = SkyGlassColorScheme) {
+                Surface(
+                    color = Color.Transparent,
+                    modifier = Modifier.fillMaxSize()
+                ) {
                     GroundStationApp(
                         initialClient = apiClient,
                         mainHandler = mainHandler,
@@ -235,7 +241,7 @@ private fun GroundStationApp(
         }
     }
 
-    // Airframe & Network Link Profiles
+    // Airframe, Link & Theme Profiles
     var frameType by remember { mutableStateOf(FrameType.fromStored(prefs.getString(KEY_FRAME_TYPE, null))) }
     var aircraftName by remember { mutableStateOf(prefs.getString(KEY_AIRCRAFT_NAME, "Aircraft-1") ?: "Aircraft-1") }
     var linkProfile by remember { mutableStateOf(LinkProfile.fromStored(prefs.getString(KEY_LINK_PROFILE, null))) }
@@ -244,6 +250,8 @@ private fun GroundStationApp(
     var webrtcPortText by remember { mutableStateOf(prefs.getString(KEY_WEBRTC_PORT, "8889") ?: "8889") }
     var autoReconnect by remember { mutableStateOf(prefs.getBoolean(KEY_AUTO_RECONNECT, true)) }
     var allowMidFlightVideo by remember { mutableStateOf(prefs.getBoolean(KEY_ALLOW_MIDFLIGHT_VIDEO, false)) }
+    var skyThemeEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SKY_THEME, true)) }
+    var weatherAutoAdjust by remember { mutableStateOf(prefs.getBoolean(KEY_WEATHER_AUTO_ADJUST, true)) }
 
     var apiClient by remember { mutableStateOf(initialClient) }
     var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
@@ -251,7 +259,7 @@ private fun GroundStationApp(
     var statusMessage by remember { mutableStateOf("Disconnected — connect to Computer Wi-Fi or 4G VPN") }
     var selectedTab by remember { mutableStateOf(GcsTab.HUD) }
 
-    // Shared mission & map state across tabs
+    // Shared mission, map & flight-track weather state
     var waypoints by remember { mutableStateOf(listOf<Waypoint>()) }
     var mapFileName by remember { mutableStateOf(savedOfflineFile?.name ?: "flight_zone_z18.mbtiles") }
     var demFileName by remember { mutableStateOf(savedDemFile?.name ?: "elevation_z14.mbtiles") }
@@ -263,10 +271,48 @@ private fun GroundStationApp(
     var lastMapCenter by remember { mutableStateOf(GeoPoint(33.8938, 35.5018)) }
     var lastMapZoom by remember { mutableDoubleStateOf(15.0) }
 
+    var flightWeather by remember { mutableStateOf(FlightWeather()) }
+    var showWeatherDialog by remember { mutableStateOf(false) }
+
+    val weatherAdjustments = remember(flightWeather, waypoints, frameType, weatherAutoAdjust) {
+        computeWeatherAdjustments(
+            weather = flightWeather,
+            waypoints = waypoints,
+            frameType = frameType,
+            enabled = weatherAutoAdjust
+        )
+    }
+
     val activeHost = if (linkProfile == LinkProfile.WIFI) wifiHost else cell4gHost
 
     fun postStatus(msg: String) {
         mainHandler.post { statusMessage = msg }
+    }
+
+    fun refreshTrackWeather() {
+        val targetLat = if (waypoints.isNotEmpty()) waypoints.map { it.lat }.average() else lastMapCenter.latitude
+        val targetLon = if (waypoints.isNotEmpty()) waypoints.map { it.lon }.average() else lastMapCenter.longitude
+        postStatus("Fetching flight track weather (${fmt(targetLat, 3)}, ${fmt(targetLon, 3)})...")
+        fetchFlightTrackWeatherAsync(targetLat, targetLon, mainHandler) { fetched, err ->
+            if (fetched != null) {
+                flightWeather = fetched
+                postStatus(
+                    "Track weather updated: ${fmt(fetched.windSpeedKmh, 1)} km/h ${compassDir(fetched.windFromDeg)} " +
+                        "(Gusts ${fmt(fetched.windGustKmh, 0)} km/h, ${fmt(fetched.tempC, 1)}°C)"
+                )
+            } else {
+                postStatus("Weather fetch skipped/offline: ${err ?: "no internet"} (manual override available)")
+            }
+        }
+    }
+
+    fun pushWeatherToComputer() {
+        apiClient.postWeatherAdjustments(weatherAdjustments) { ok, body ->
+            postStatus(
+                if (ok) "Weather adjustments sent to Computer (Crab ${fmt(weatherAdjustments.recommended_crab_deg, 1)}°, Airspeed ${fmt(weatherAdjustments.target_airspeed_ms, 1)} m/s)"
+                else "Weather adjust upload failed: $body"
+            )
+        }
     }
 
     fun selectFrame(next: FrameType) {
@@ -360,171 +406,234 @@ private fun GroundStationApp(
 
     LaunchedEffect(Unit) {
         reconnect(activeHost, linkProfile)
+        refreshTrackWeather()
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        TopStatusBar(
-            linkState = linkState,
-            linkProfile = linkProfile,
-            frameType = frameType,
-            telemetry = telemetry,
-            onStopAll = {
-                apiClient.stopTests { ok, body ->
-                    postStatus(if (ok) "All tests stopped" else "Stop failed: $body")
-                }
+    // Weather Manual Override / Calibration Dialog (accessible from Top Bar, HUD, or 3D Sim)
+    if (showWeatherDialog) {
+        WeatherOverrideDialog(
+            weather = flightWeather,
+            adjustments = weatherAdjustments,
+            onWeatherChange = { updated ->
+                flightWeather = updated.copy(
+                    turbulenceLevel = classifyTurbulence(updated.windSpeedKmh, updated.windGustKmh),
+                    source = "Manual Override"
+                )
             },
-            modifier = Modifier.zIndex(20f)
+            onFetchLive = { refreshTrackWeather() },
+            onPushToComputer = { pushWeatherToComputer() },
+            onDismiss = { showWeatherDialog = false }
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Animated Sky & Moving Clouds Backdrop across the whole app
+        AnimatedSkyBackdrop(
+            weather = flightWeather,
+            enabled = skyThemeEnabled,
+            modifier = Modifier.fillMaxSize()
         )
 
-        TabRow(
-            selectedTabIndex = selectedTab.ordinal,
-            modifier = Modifier.zIndex(20f)
-        ) {
-            GcsTab.entries.forEach { tab ->
-                val icon = when (tab) {
-                    GcsTab.HUD -> Icons.Default.Dashboard
-                    GcsTab.MAP -> Icons.Default.Map
-                    GcsTab.TESTS -> Icons.Default.Build
-                    GcsTab.VISION -> Icons.Default.Videocam
-                    GcsTab.SIM3D -> Icons.Default.Flight
-                }
-                Tab(
-                    selected = selectedTab == tab,
-                    onClick = { selectedTab = tab },
-                    modifier = Modifier.height(36.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(icon, contentDescription = tab.label, modifier = Modifier.size(15.dp))
-                        Text(tab.label, fontSize = 12.sp, maxLines = 1)
+        Column(modifier = Modifier.fillMaxSize()) {
+            TopStatusBar(
+                linkState = linkState,
+                linkProfile = linkProfile,
+                frameType = frameType,
+                telemetry = telemetry,
+                weather = flightWeather,
+                weatherAdjustments = weatherAdjustments,
+                onOpenWeather = { showWeatherDialog = true },
+                onStopAll = {
+                    apiClient.stopTests { ok, body ->
+                        postStatus(if (ok) "All tests stopped" else "Stop failed: $body")
                     }
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clipToBounds()
-                .padding(if (selectedTab == GcsTab.MAP) 0.dp else 6.dp)
-        ) {
-            when (selectedTab) {
-                GcsTab.HUD -> HudTab(
-                    linkProfile = linkProfile,
-                    onSwitchLinkProfile = ::switchLinkProfile,
-                    host = activeHost,
-                    onHostChange = ::updateActiveHost,
-                    linkState = linkState,
-                    autoReconnect = autoReconnect,
-                    onAutoReconnectChange = { enabled ->
-                        autoReconnect = enabled
-                        prefs.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply()
-                        apiClient.setAutoReconnect(enabled)
-                    },
-                    frameType = frameType,
-                    onSelectFrame = ::selectFrame,
-                    aircraftName = aircraftName,
-                    onAircraftNameChange = ::updateAircraftName,
-                    telemetry = telemetry,
-                    onConnect = { reconnect(activeHost, linkProfile) },
-                    onDisconnect = {
-                        apiClient.disconnectTelemetry()
-                        linkState = LinkState.DISCONNECTED
-                        postStatus("Disconnected manually")
-                    }
-                )
-
-                GcsTab.MAP -> MapTab(
-                    apiClient = apiClient,
-                    mainHandler = mainHandler,
-                    telemetry = telemetry,
-                    frameType = frameType,
-                    aircraftName = aircraftName,
-                    waypoints = waypoints,
-                    onWaypointsChange = { waypoints = it },
-                    mapFileName = mapFileName,
-                    onMapFileNameChange = { mapFileName = it },
-                    demFileName = demFileName,
-                    onDemFileNameChange = { demFileName = it },
-                    offlineMapFile = offlineMapFile,
-                    offlineDemFile = offlineDemFile,
-                    mapRevision = mapRevision,
-                    mapLayerMode = mapLayerMode,
-                    satProvider = satProvider,
-                    onSelectLayerMode = ::selectLayerMode,
-                    onSelectSatProvider = ::selectSatProvider,
-                    onOfflineMapLoaded = ::activateOfflineFile,
-                    onOfflineDemLoaded = ::activateDemFile,
-                    initialCenter = lastMapCenter,
-                    initialZoom = lastMapZoom,
-                    onViewportSaved = { center, zoom ->
-                        lastMapCenter = center
-                        lastMapZoom = zoom
-                    },
-                    onStatus = ::postStatus
-                )
-
-                GcsTab.TESTS -> TestsTab(
-                    apiClient = apiClient,
-                    frameType = frameType,
-                    armed = telemetry.fc.armed,
-                    onStatus = ::postStatus
-                )
-
-                GcsTab.VISION -> VisionStage2Tab(
-                    apiClient = apiClient,
-                    mainHandler = mainHandler,
-                    telemetry = telemetry,
-                    linkProfile = linkProfile,
-                    allowMidFlightVideo = allowMidFlightVideo,
-                    onAllowMidFlightVideoChange = { enabled ->
-                        allowMidFlightVideo = enabled
-                        prefs.edit().putBoolean(KEY_ALLOW_MIDFLIGHT_VIDEO, enabled).apply()
-                    },
-                    webrtcPortText = webrtcPortText,
-                    onWebRtcPortChange = ::updateWebRtcPort,
-                    isTabVisible = true,
-                    onStatus = ::postStatus
-                )
-
-                GcsTab.SIM3D -> Sim3DTab(
-                    apiClient = apiClient,
-                    mainHandler = mainHandler,
-                    telemetry = telemetry,
-                    frameType = frameType,
-                    aircraftName = aircraftName,
-                    waypoints = waypoints,
-                    offlineMapFile = offlineMapFile,
-                    offlineDemFile = offlineDemFile,
-                    mapRevision = mapRevision,
-                    onLoadDemoWaypoints = {
-                        val c = lastMapCenter
-                        waypoints = listOf(
-                            Waypoint(0, c.latitude, c.longitude, 75, "NAV"),
-                            Waypoint(1, c.latitude + 0.0022, c.longitude + 0.0014, 95, "NAV"),
-                            Waypoint(2, c.latitude + 0.0020, c.longitude + 0.0042, 85, "STAGE2_HANDOFF"),
-                            Waypoint(3, c.latitude - 0.0005, c.longitude + 0.0028, 70, "NAV")
-                        )
-                        postStatus("Loaded 4-point demo route for 3D Sim")
-                    },
-                    onStatus = ::postStatus
-                )
-            }
-        }
-
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth().zIndex(20f)
-        ) {
-            Text(
-                text = statusMessage,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
+                },
+                modifier = Modifier.zIndex(20f)
             )
+
+            TabRow(
+                selectedTabIndex = selectedTab.ordinal,
+                containerColor = Color(0xB808182A),
+                contentColor = Color(0xFFE1F5FE),
+                modifier = Modifier.zIndex(20f)
+            ) {
+                GcsTab.entries.forEach { tab ->
+                    val icon = when (tab) {
+                        GcsTab.HUD -> Icons.Default.Dashboard
+                        GcsTab.MAP -> Icons.Default.Map
+                        GcsTab.TESTS -> Icons.Default.Build
+                        GcsTab.VISION -> Icons.Default.Videocam
+                        GcsTab.SIM3D -> Icons.Default.Flight
+                    }
+                    Tab(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(icon, contentDescription = tab.label, modifier = Modifier.size(15.dp))
+                            Text(tab.label, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .padding(if (selectedTab == GcsTab.MAP) 0.dp else 6.dp)
+            ) {
+                when (selectedTab) {
+                    GcsTab.HUD -> HudTab(
+                        linkProfile = linkProfile,
+                        onSwitchLinkProfile = ::switchLinkProfile,
+                        host = activeHost,
+                        onHostChange = ::updateActiveHost,
+                        linkState = linkState,
+                        autoReconnect = autoReconnect,
+                        onAutoReconnectChange = { enabled ->
+                            autoReconnect = enabled
+                            prefs.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply()
+                            apiClient.setAutoReconnect(enabled)
+                        },
+                        skyThemeEnabled = skyThemeEnabled,
+                        onSkyThemeChange = { enabled ->
+                            skyThemeEnabled = enabled
+                            prefs.edit().putBoolean(KEY_SKY_THEME, enabled).apply()
+                        },
+                        frameType = frameType,
+                        onSelectFrame = ::selectFrame,
+                        aircraftName = aircraftName,
+                        onAircraftNameChange = ::updateAircraftName,
+                        telemetry = telemetry,
+                        weather = flightWeather,
+                        weatherAdjustments = weatherAdjustments,
+                        weatherAutoAdjust = weatherAutoAdjust,
+                        onWeatherAutoAdjustChange = { enabled ->
+                            weatherAutoAdjust = enabled
+                            prefs.edit().putBoolean(KEY_WEATHER_AUTO_ADJUST, enabled).apply()
+                        },
+                        onRefreshWeather = ::refreshTrackWeather,
+                        onOpenWeatherOverride = { showWeatherDialog = true },
+                        onPushWeatherToComputer = ::pushWeatherToComputer,
+                        onConnect = { reconnect(activeHost, linkProfile) },
+                        onDisconnect = {
+                            apiClient.disconnectTelemetry()
+                            linkState = LinkState.DISCONNECTED
+                            postStatus("Disconnected manually")
+                        }
+                    )
+
+                    GcsTab.MAP -> MapTab(
+                        apiClient = apiClient,
+                        mainHandler = mainHandler,
+                        telemetry = telemetry,
+                        frameType = frameType,
+                        aircraftName = aircraftName,
+                        waypoints = waypoints,
+                        onWaypointsChange = { waypoints = it },
+                        mapFileName = mapFileName,
+                        onMapFileNameChange = { mapFileName = it },
+                        demFileName = demFileName,
+                        onDemFileNameChange = { demFileName = it },
+                        offlineMapFile = offlineMapFile,
+                        offlineDemFile = offlineDemFile,
+                        mapRevision = mapRevision,
+                        mapLayerMode = mapLayerMode,
+                        satProvider = satProvider,
+                        weather = flightWeather,
+                        weatherAdjustments = weatherAdjustments,
+                        onRefreshWeather = ::refreshTrackWeather,
+                        onOpenWeatherOverride = { showWeatherDialog = true },
+                        onSelectLayerMode = ::selectLayerMode,
+                        onSelectSatProvider = ::selectSatProvider,
+                        onOfflineMapLoaded = ::activateOfflineFile,
+                        onOfflineDemLoaded = ::activateDemFile,
+                        initialCenter = lastMapCenter,
+                        initialZoom = lastMapZoom,
+                        onViewportSaved = { center, zoom ->
+                            lastMapCenter = center
+                            lastMapZoom = zoom
+                        },
+                        onStatus = ::postStatus
+                    )
+
+                    GcsTab.TESTS -> TestsTab(
+                        apiClient = apiClient,
+                        frameType = frameType,
+                        armed = telemetry.fc.armed,
+                        onStatus = ::postStatus
+                    )
+
+                    GcsTab.VISION -> VisionStage2Tab(
+                        apiClient = apiClient,
+                        mainHandler = mainHandler,
+                        telemetry = telemetry,
+                        linkProfile = linkProfile,
+                        allowMidFlightVideo = allowMidFlightVideo,
+                        onAllowMidFlightVideoChange = { enabled ->
+                            allowMidFlightVideo = enabled
+                            prefs.edit().putBoolean(KEY_ALLOW_MIDFLIGHT_VIDEO, enabled).apply()
+                        },
+                        webrtcPortText = webrtcPortText,
+                        onWebRtcPortChange = ::updateWebRtcPort,
+                        isTabVisible = true,
+                        onStatus = ::postStatus
+                    )
+
+                    GcsTab.SIM3D -> Sim3DTab(
+                        apiClient = apiClient,
+                        mainHandler = mainHandler,
+                        telemetry = telemetry,
+                        frameType = frameType,
+                        aircraftName = aircraftName,
+                        waypoints = waypoints,
+                        offlineMapFile = offlineMapFile,
+                        offlineDemFile = offlineDemFile,
+                        mapRevision = mapRevision,
+                        weather = flightWeather,
+                        weatherAdjustments = weatherAdjustments,
+                        weatherAutoAdjust = weatherAutoAdjust,
+                        onWeatherAutoAdjustChange = { enabled ->
+                            weatherAutoAdjust = enabled
+                            prefs.edit().putBoolean(KEY_WEATHER_AUTO_ADJUST, enabled).apply()
+                        },
+                        skyThemeEnabled = skyThemeEnabled,
+                        onRefreshWeather = ::refreshTrackWeather,
+                        onOpenWeatherOverride = { showWeatherDialog = true },
+                        onPushWeatherToComputer = ::pushWeatherToComputer,
+                        onLoadDemoWaypoints = {
+                            val c = lastMapCenter
+                            waypoints = listOf(
+                                Waypoint(0, c.latitude, c.longitude, 75, "NAV"),
+                                Waypoint(1, c.latitude + 0.0022, c.longitude + 0.0014, 95, "NAV"),
+                                Waypoint(2, c.latitude + 0.0020, c.longitude + 0.0042, 85, "STAGE2_HANDOFF"),
+                                Waypoint(3, c.latitude - 0.0005, c.longitude + 0.0028, 70, "NAV")
+                            )
+                            postStatus("Loaded 4-point demo route for 3D Sim")
+                        },
+                        onStatus = ::postStatus
+                    )
+                }
+            }
+
+            Surface(
+                color = Color(0xCC071526),
+                modifier = Modifier.fillMaxWidth().zIndex(20f)
+            ) {
+                Text(
+                    text = statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFD6EEF8),
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
+                )
+            }
         }
     }
 }
@@ -535,6 +644,9 @@ private fun TopStatusBar(
     linkProfile: LinkProfile,
     frameType: FrameType,
     telemetry: TelemetryPacket,
+    weather: FlightWeather,
+    weatherAdjustments: WeatherAdjustmentPayload,
+    onOpenWeather: () -> Unit,
     onStopAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -545,8 +657,14 @@ private fun TopStatusBar(
         LinkState.CONNECTING, LinkState.RECONNECTING -> Color(0xFFFFA726)
         LinkState.DISCONNECTED -> Color(0xFFE53935)
     }
+    val wxBorderColor = when (weatherAdjustments.hazard_index) {
+        "EXTREME" -> Color(0xCCEF5350)
+        "HIGH" -> Color(0xCCFFA726)
+        "MODERATE" -> Color(0xCCFFEE58)
+        else -> Color(0x6681D4FA)
+    }
 
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = modifier.fillMaxWidth()) {
+    Surface(color = Color(0xD407172B), modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -560,9 +678,9 @@ private fun TopStatusBar(
                     .clip(CircleShape)
                     .background(dotColor)
             )
-            Text("GS", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text("GS", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color.White)
 
-            Surface(color = Color(0xFF263238), shape = RoundedCornerShape(6.dp)) {
+            Surface(color = Color(0x99163554), shape = RoundedCornerShape(6.dp), border = GlassCardBorder) {
                 Text(
                     text = "${frameType.shortLabel} • ${linkProfile.shortLabel}",
                     color = Color(0xFF80DEEA),
@@ -583,12 +701,35 @@ private fun TopStatusBar(
                 )
             }
 
-            Text("Mode: ${fc.mode}", fontSize = 11.sp, maxLines = 1)
-            Text("VBAT: ${fmt(fc.vbat, 2)}V", fontSize = 11.sp, maxLines = 1)
-            Text("GPS: ${fc.sats}", fontSize = 11.sp, maxLines = 1)
-            Text("Stage: ${comp.stage}", fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            Text("Mode:${fc.mode}", fontSize = 11.sp, maxLines = 1)
+            Text("${fmt(fc.vbat, 1)}V", fontSize = 11.sp, maxLines = 1)
+            Text("GPS:${fc.sats}", fontSize = 11.sp, maxLines = 1)
+            Text(comp.stage, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, color = Color(0xFFB3E5FC))
 
             Spacer(modifier = Modifier.weight(1f))
+
+            // Interactive Live Weather Pill (tap from any tab to inspect/override weather)
+            Surface(
+                color = Color(0xB30F2942),
+                shape = RoundedCornerShape(8.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, wxBorderColor),
+                modifier = Modifier.clickable { onOpenWeather() }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(Icons.Default.Air, contentDescription = "Weather", tint = Color(0xFF81D4FA), modifier = Modifier.size(14.dp))
+                    Text(
+                        text = "${fmt(weather.windSpeedKmh, 0)} km/h ${compassDir(weather.windFromDeg)} • G${fmt(weather.windGustKmh, 0)} • ${fmt(weather.tempC, 0)}°C",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFE1F5FE),
+                        maxLines = 1
+                    )
+                }
+            }
 
             Button(
                 onClick = onStopAll,
@@ -605,6 +746,112 @@ private fun TopStatusBar(
 }
 
 @Composable
+private fun WeatherOverrideDialog(
+    weather: FlightWeather,
+    adjustments: WeatherAdjustmentPayload,
+    onWeatherChange: (FlightWeather) -> Unit,
+    onFetchLive: () -> Unit,
+    onPushToComputer: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xF00B1C30),
+        title = { Text("Flight Track Weather & Calibration", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // Quick Presets
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { onWeatherChange(weather.copy(windSpeedKmh = 8.0, windGustKmh = 12.0, cloudCoverPct = 20, weatherCode = 1)) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(30.dp)
+                    ) { Text("Calm", fontSize = 10.sp) }
+                    OutlinedButton(
+                        onClick = { onWeatherChange(weather.copy(windSpeedKmh = 24.0, windGustKmh = 36.0, cloudCoverPct = 48, weatherCode = 2)) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(30.dp)
+                    ) { Text("Crosswind", fontSize = 10.sp) }
+                    OutlinedButton(
+                        onClick = { onWeatherChange(weather.copy(windSpeedKmh = 38.0, windGustKmh = 52.0, cloudCoverPct = 90, weatherCode = 63)) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(30.dp)
+                    ) { Text("Storm", fontSize = 10.sp) }
+                }
+
+                Text("Wind Speed: ${fmt(weather.windSpeedKmh, 0)} km/h", fontSize = 11.sp)
+                Slider(
+                    value = weather.windSpeedKmh.toFloat().coerceIn(0f, 65f),
+                    onValueChange = { v ->
+                        val gust = max(weather.windGustKmh, v.toDouble())
+                        onWeatherChange(weather.copy(windSpeedKmh = v.toDouble(), windGustKmh = gust))
+                    },
+                    valueRange = 0f..65f,
+                    modifier = Modifier.height(28.dp)
+                )
+
+                Text("Wind Gusts: ${fmt(weather.windGustKmh, 0)} km/h (Turbulence: ${adjustments.turbulence})", fontSize = 11.sp)
+                Slider(
+                    value = weather.windGustKmh.toFloat().coerceIn(0f, 80f),
+                    onValueChange = { v ->
+                        onWeatherChange(weather.copy(windGustKmh = max(v.toDouble(), weather.windSpeedKmh)))
+                    },
+                    valueRange = 0f..80f,
+                    modifier = Modifier.height(28.dp)
+                )
+
+                Text("Wind From: ${weather.windFromDeg.roundToInt()}° (${compassDir(weather.windFromDeg)})", fontSize = 11.sp)
+                Slider(
+                    value = weather.windFromDeg.toFloat().coerceIn(0f, 360f),
+                    onValueChange = { v -> onWeatherChange(weather.copy(windFromDeg = v.toDouble())) },
+                    valueRange = 0f..360f,
+                    modifier = Modifier.height(28.dp)
+                )
+
+                Text("Temp: ${fmt(weather.tempC, 1)}°C  •  Pressure: ${fmt(weather.pressureHpa, 0)} hPa  •  Clouds: ${weather.cloudCoverPct}%", fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Slider(
+                        value = weather.tempC.toFloat().coerceIn(-5f, 45f),
+                        onValueChange = { v -> onWeatherChange(weather.copy(tempC = v.toDouble())) },
+                        valueRange = -5f..45f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    Slider(
+                        value = weather.cloudCoverPct.toFloat().coerceIn(0f, 100f),
+                        onValueChange = { v -> onWeatherChange(weather.copy(cloudCoverPct = v.roundToInt())) },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+
+                HorizontalDivider(color = Color(0x3381D4FA))
+                Text(
+                    "Computed: Crab ${fmt(adjustments.recommended_crab_deg, 1)}° • Airspeed ${fmt(adjustments.target_airspeed_ms, 1)} m/s • " +
+                        "Gain ${adjustments.autopilot_gain_mode} • Power +${fmt(adjustments.motor_power_comp_pct, 1)}%",
+                    fontSize = 11.sp,
+                    color = Color(0xFF80DEEA)
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onFetchLive, modifier = Modifier.weight(1f)) {
+                        Text("Fetch Live", fontSize = 11.sp)
+                    }
+                    Button(onClick = onPushToComputer, modifier = Modifier.weight(1f)) {
+                        Text("Apply → Computer", fontSize = 11.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
 private fun HudTab(
     linkProfile: LinkProfile,
     onSwitchLinkProfile: (LinkProfile) -> Unit,
@@ -613,11 +860,20 @@ private fun HudTab(
     linkState: LinkState,
     autoReconnect: Boolean,
     onAutoReconnectChange: (Boolean) -> Unit,
+    skyThemeEnabled: Boolean,
+    onSkyThemeChange: (Boolean) -> Unit,
     frameType: FrameType,
     onSelectFrame: (FrameType) -> Unit,
     aircraftName: String,
     onAircraftNameChange: (String) -> Unit,
     telemetry: TelemetryPacket,
+    weather: FlightWeather,
+    weatherAdjustments: WeatherAdjustmentPayload,
+    weatherAutoAdjust: Boolean,
+    onWeatherAutoAdjustChange: (Boolean) -> Unit,
+    onRefreshWeather: () -> Unit,
+    onOpenWeatherOverride: () -> Unit,
+    onPushWeatherToComputer: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -630,8 +886,12 @@ private fun HudTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Computer Network Link Card (Local Wi-Fi vs 4G / Tailscale VPN + Auto-Reconnect)
-        Card(modifier = Modifier.fillMaxWidth()) {
+        // Computer Network Link Card
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -648,6 +908,9 @@ private fun HudTab(
                         )
                     }
                     Spacer(Modifier.weight(1f))
+                    Text("Sky Theme", fontSize = 11.sp)
+                    Switch(checked = skyThemeEnabled, onCheckedChange = onSkyThemeChange)
+                    Spacer(Modifier.width(4.dp))
                     Text("Auto-Reconnect", fontSize = 11.sp)
                     Switch(checked = autoReconnect, onCheckedChange = onAutoReconnectChange)
                 }
@@ -683,7 +946,11 @@ private fun HudTab(
         }
 
         // Universal Airframe Profile Card
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -714,15 +981,68 @@ private fun HudTab(
             }
         }
 
+        // Flight Track Weather & Computer Auto-Adjustments Summary Card
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.Air, contentDescription = null, tint = Color(0xFF4FC3F7), modifier = Modifier.size(18.dp))
+                    Text("Flight Track Weather & Computer Adjustments", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("Auto-Adjust", fontSize = 11.sp)
+                    Switch(checked = weatherAutoAdjust, onCheckedChange = onWeatherAutoAdjustChange)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        MetricRow("Wind / Gusts", "${fmt(weather.windSpeedKmh, 1)} / ${fmt(weather.windGustKmh, 0)} km/h (${compassDir(weather.windFromDeg)})")
+                        MetricRow("Temp / Pressure", "${fmt(weather.tempC, 1)}°C • ${fmt(weather.pressureHpa, 0)} hPa")
+                        MetricRow("Sky / Turbulence", "${weatherCodeSummary(weather.weatherCode)} • ${weather.turbulenceLevel}")
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        MetricRow("Auto Crab / Airspeed", "${fmt(weatherAdjustments.recommended_crab_deg, 1)}° • ${fmt(weatherAdjustments.target_airspeed_ms, 1)} m/s")
+                        MetricRow("Autopilot Gain / Power", "${weatherAdjustments.autopilot_gain_mode} • +${fmt(weatherAdjustments.motor_power_comp_pct, 1)}%")
+                        MetricRow("Hazard / Failsafe", "${weatherAdjustments.hazard_index} (${weatherAdjustments.failsafe_action})")
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = onRefreshWeather, modifier = Modifier.height(32.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+                        Text("Fetch Live Weather", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = onOpenWeatherOverride, modifier = Modifier.height(32.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+                        Text("Manual Override", fontSize = 11.sp)
+                    }
+                    Button(onClick = onPushWeatherToComputer, modifier = Modifier.height(32.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+                        Text("Apply to Computer", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
         // Telemetry Cards (Flight Controller & Onboard Computer)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Card(modifier = Modifier.weight(1f)) {
+            Card(
+                colors = glassCardColors(),
+                border = GlassCardBorder,
+                modifier = Modifier.weight(1f)
+            ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Flight Controller (FC)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), color = Color(0x3381D4FA))
                     MetricRow("FC Link", if (fc.connected) "Online" else "Offline")
                     MetricRow("Armed", if (fc.armed) "YES" else "No")
                     MetricRow("Flight Mode", fc.mode)
@@ -734,10 +1054,14 @@ private fun HudTab(
                 }
             }
 
-            Card(modifier = Modifier.weight(1f)) {
+            Card(
+                colors = glassCardColors(),
+                border = GlassCardBorder,
+                modifier = Modifier.weight(1f)
+            ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Onboard Computer", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), color = Color(0x3381D4FA))
                     MetricRow("Link Status", "${linkState.name} (${linkProfile.shortLabel})")
                     MetricRow("Active Stage", comp.stage)
                     MetricRow("CPU Temp", "${fmt(comp.cpu_temp, 1)} °C")
@@ -777,6 +1101,10 @@ private fun MapTab(
     mapRevision: Int,
     mapLayerMode: MapLayerMode,
     satProvider: SatelliteProvider,
+    weather: FlightWeather,
+    weatherAdjustments: WeatherAdjustmentPayload,
+    onRefreshWeather: () -> Unit,
+    onOpenWeatherOverride: () -> Unit,
     onSelectLayerMode: (MapLayerMode) -> Unit,
     onSelectSatProvider: (SatelliteProvider) -> Unit,
     onOfflineMapLoaded: (File) -> Unit,
@@ -1223,8 +1551,9 @@ private fun MapTab(
 
         // Top-Left Floating Layer Switcher + Save Radius
         Surface(
-            color = Color(0xD9121212),
+            color = Color(0xD90A1A2D),
             shape = RoundedCornerShape(10.dp),
+            border = GlassCardBorder,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(8.dp)
@@ -1275,7 +1604,7 @@ private fun MapTab(
             }
         }
 
-        // Bottom-Left Recenter FAB + Quick Undo
+        // Bottom-Left Recenter FAB + Quick Undo + Track Wind Pill
         Row(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -1319,13 +1648,28 @@ private fun MapTab(
                     Text("Undo WP", fontSize = 11.sp)
                 }
             }
+
+            Surface(
+                color = Color(0xD40A1A2D),
+                shape = RoundedCornerShape(8.dp),
+                border = GlassCardBorder,
+                modifier = Modifier.clickable { onOpenWeatherOverride() }
+            ) {
+                Text(
+                    text = "Wind ${fmt(weather.windSpeedKmh, 0)} km/h ${compassDir(weather.windFromDeg)} • Crab ${fmt(weatherAdjustments.recommended_crab_deg, 1)}°",
+                    fontSize = 10.sp,
+                    color = Color(0xFF80DEEA),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                )
+            }
         }
 
         // Top-Right Floating Expand Button
         if (!isSidePanelOpen) {
             Surface(
-                color = Color(0xE61A202C),
+                color = Color(0xE60B1D33),
                 shape = RoundedCornerShape(10.dp),
+                border = GlassCardBorder,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(8.dp)
@@ -1363,7 +1707,7 @@ private fun MapTab(
             }
         }
 
-        // Expandable Right-Side Overlay Panel
+        // Expandable Right-Side Glass Overlay Panel
         AnimatedVisibility(
             visible = isSidePanelOpen,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
@@ -1375,7 +1719,8 @@ private fun MapTab(
                 .zIndex(8f)
         ) {
             Surface(
-                color = Color(0xF2181C24),
+                color = Color(0xEB0A192B),
+                border = GlassCardBorder,
                 tonalElevation = 8.dp,
                 shadowElevation = 10.dp,
                 modifier = Modifier.fillMaxSize()
@@ -1412,7 +1757,7 @@ private fun MapTab(
                         }
                     }
 
-                    HorizontalDivider()
+                    HorizontalDivider(color = Color(0x3381D4FA))
 
                     if (panelSection == 0) {
                         Row(
@@ -1516,10 +1861,11 @@ private fun MapTab(
                                         dem_file = demFileName.trim(),
                                         sync_to_fc = syncToFc,
                                         cruise_alt_m = alt,
-                                        waypoints = waypoints
+                                        waypoints = waypoints,
+                                        weather_adjustments = weatherAdjustments
                                     )
                                     apiClient.postMission(payload) { ok, body ->
-                                        onStatus(if (ok) "Mission uploaded to Computer (${waypoints.size} WPs)" else "Upload error: $body")
+                                        onStatus(if (ok) "Mission + weather uploaded (${waypoints.size} WPs)" else "Upload error: $body")
                                     }
                                 },
                                 enabled = waypoints.isNotEmpty(),
@@ -1536,6 +1882,16 @@ private fun MapTab(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            OutlinedButton(
+                                onClick = onRefreshWeather,
+                                modifier = Modifier.fillMaxWidth().height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Refresh Weather for Flight Track", fontSize = 11.sp)
+                            }
+
                             Text("Offline Save Radius (around view + WPs)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OfflineRadiusOption.entries.forEach { opt ->
@@ -1616,7 +1972,7 @@ private fun MapTab(
                                 }
                             }
 
-                            HorizontalDivider()
+                            HorizontalDivider(color = Color(0x3381D4FA))
                             Text("Transfer to Computer / Downloads", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
 
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1673,7 +2029,7 @@ private fun MapTab(
                                 Text("Export Sat & DEM to Downloads", fontSize = 11.sp)
                             }
 
-                            HorizontalDivider()
+                            HorizontalDivider(color = Color(0x3381D4FA))
 
                             OutlinedTextField(
                                 value = cruiseAltText,
@@ -1721,7 +2077,7 @@ private fun TestsTab(
     var servoDurationMs by remember { mutableFloatStateOf(1000f) }
 
     var propRemovedConfirmed by remember { mutableStateOf(false) }
-    var selectedMotorIndex by remember { mutableIntStateOf(0) } // 0 = Main/All, 1..4 = Quad M1..M4
+    var selectedMotorIndex by remember { mutableIntStateOf(0) }
     var motorThrottlePct by remember { mutableFloatStateOf(10f) }
     var motorDurationMs by remember { mutableFloatStateOf(1500f) }
 
@@ -1739,7 +2095,7 @@ private fun TestsTab(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (armed) {
-            Surface(color = Color(0xFFB71C1C), modifier = Modifier.fillMaxWidth()) {
+            Surface(color = Color(0xFFB71C1C), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = "AIRCRAFT IS ARMED — Pre-flight servo and motor tests are locked.",
                     color = Color.White,
@@ -1754,7 +2110,11 @@ private fun TestsTab(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Card(modifier = Modifier.weight(1f)) {
+            Card(
+                colors = glassCardColors(),
+                border = GlassCardBorder,
+                modifier = Modifier.weight(1f)
+            ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Servo Test (${frameType.displayName})", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1821,7 +2181,11 @@ private fun TestsTab(
                 }
             }
 
-            Card(modifier = Modifier.weight(1f)) {
+            Card(
+                colors = glassCardColors(),
+                border = GlassCardBorder,
+                modifier = Modifier.weight(1f)
+            ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(frameType.motorCardTitle, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(28.dp)) {
@@ -1992,8 +2356,11 @@ private fun VisionStage2Tab(
     }
 
     Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Left: Live Camera Preview (Ground MJPEG / 4G Low-BW MJPEG / 4G WebRTC)
-        Card(modifier = Modifier.weight(1.15f).fillMaxHeight()) {
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.weight(1.15f).fillMaxHeight()
+        ) {
             Column(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2022,7 +2389,6 @@ private fun VisionStage2Tab(
                     )
                 }
 
-                // 4G / WebRTC Stream Preset & Mid-Flight Video Bar
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2054,6 +2420,7 @@ private fun VisionStage2Tab(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black),
                     contentAlignment = Alignment.Center
                 ) {
@@ -2124,8 +2491,11 @@ private fun VisionStage2Tab(
             }
         }
 
-        // Right: Stage 2 Model Upload + Vision Config
-        Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.weight(1f).fillMaxHeight()
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2181,7 +2551,7 @@ private fun VisionStage2Tab(
                 }
                 Text(uploadResult, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), color = Color(0x3381D4FA))
 
                 Text("Stage 1 Params (Down Cam)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2591,7 +2961,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.8")
+                            .header("User-Agent", "GS/0.9")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -2720,7 +3090,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.8")
+                            .header("User-Agent", "GS/0.9")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

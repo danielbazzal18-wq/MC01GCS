@@ -26,6 +26,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -41,9 +42,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc01.gcs.api.ComputerApiClient
+import com.mc01.gcs.api.FlightWeather
 import com.mc01.gcs.api.FrameType
 import com.mc01.gcs.api.TelemetryPacket
 import com.mc01.gcs.api.Waypoint
+import com.mc01.gcs.api.WeatherAdjustmentPayload
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.*
@@ -101,9 +104,16 @@ private data class BuiltScene3D(
 private data class SimFlightState(
     val pos: Vec3 = Vec3(0f, 80f, 0f),
     val headingRad: Float = 0f,
+    val trackRad: Float = 0f,
+    val crabDeg: Float = 0f,
+    val airspeedMs: Float = 18f,
+    val groundSpeedMs: Float = 18f,
+    val crosswindKmh: Float = 0f,
+    val headwindKmh: Float = 0f,
     val pitchRad: Float = 0f,
     val rollRad: Float = 0f,
     val rotorSpinRad: Float = 0f,
+    val simTimeSec: Float = 0f,
     val targetWpIdx: Int = 1,
     val distToTargetM: Float = 0f,
     val stage2Active: Boolean = false,
@@ -138,24 +148,34 @@ internal fun Sim3DTab(
     offlineMapFile: File?,
     offlineDemFile: File?,
     mapRevision: Int,
+    weather: FlightWeather,
+    weatherAdjustments: WeatherAdjustmentPayload,
+    weatherAutoAdjust: Boolean,
+    onWeatherAutoAdjustChange: (Boolean) -> Unit,
+    skyThemeEnabled: Boolean,
+    onRefreshWeather: () -> Unit,
+    onOpenWeatherOverride: () -> Unit,
+    onPushWeatherToComputer: () -> Unit,
     onLoadDemoWaypoints: () -> Unit,
     onStatus: (String) -> Unit
 ) {
     var camMode by remember { mutableStateOf(SimCamMode.CHASE) }
     var isPlaying by remember { mutableStateOf(false) }
     var loopRoute by remember { mutableStateOf(true) }
-    var airspeedMs by remember { mutableFloatStateOf(if (frameType.isMultirotor) 12f else 18f) }
+    var airspeedMs by remember(frameType) { mutableFloatStateOf(frameType.baseCruiseMs.toFloat()) }
     var simSpeed by remember { mutableFloatStateOf(1f) }
     var invertPitch by remember { mutableStateOf(false) }
     var invertRoll by remember { mutableStateOf(false) }
+    var rightPanelTab by remember { mutableIntStateOf(0) } // 0 = Weather & Adjust, 1 = Flight & Servos
 
-    // Optional Wing Flaps (CH4/CH5 for Flying Wing, CH5 for Standard/V-Tail)
+    // Optional Wing Flaps
     var wingFlapsEnabled by remember { mutableStateOf(false) }
     var flapDeployPct by remember { mutableFloatStateOf(0f) }
 
-    // 3D Terrain Overlay toggles
+    // 3D Terrain & Weather Overlay toggles
     var showSatTexture by remember { mutableStateOf(true) }
     var showDemGrid by remember { mutableStateOf(true) }
+    var showWindVectors by remember { mutableStateOf(true) }
     var demReliefScale by remember { mutableFloatStateOf(1.5f) }
 
     // Live hardware bench servo mirroring
@@ -164,9 +184,9 @@ internal fun Sim3DTab(
     var servoTxCount by remember { mutableIntStateOf(0) }
     var lastServoTxStatus by remember { mutableStateOf("Standby (${frameType.shortLabel})") }
 
-    // Orbit camera controls (draggable on the 3D canvas)
+    // Orbit camera controls
     var orbitYawDeg by remember { mutableFloatStateOf(35f) }
-    var orbitPitchDeg by remember { mutableFloatStateOf(30f) }
+    var orbitPitchDeg by remember { mutableFloatStateOf(28f) }
     var orbitDistScale by remember { mutableFloatStateOf(1f) }
 
     // Scene geometry + stitched offline satellite texture
@@ -196,14 +216,32 @@ internal fun Sim3DTab(
         }
         val start = wps.first()
         val next = wps.getOrNull(1) ?: start
-        val initHeading = atan2(next.pos.x - start.pos.x, next.pos.z - start.pos.z)
+        val initTrack = atan2(next.pos.x - start.pos.x, next.pos.z - start.pos.z)
         val dist = hypot((next.pos.x - start.pos.x).toDouble(), (next.pos.z - start.pos.z).toDouble()).toFloat()
+        val initAirspeed = if (weatherAutoAdjust) {
+            (airspeedMs + weatherAdjustments.gust_margin_ms.toFloat()).coerceIn(10f, 32f)
+        } else {
+            airspeedMs
+        }
+        val initLeg = computeLegWindComponents(
+            trackHeadingDeg = ((Math.toDegrees(initTrack.toDouble()) + 360.0) % 360.0),
+            weather = weather,
+            airspeedMs = initAirspeed.toDouble()
+        )
+        val initCrabRad = if (weatherAutoAdjust) Math.toRadians(initLeg.crabAngleDeg).toFloat() else 0f
         flight = SimFlightState(
             pos = start.pos,
-            headingRad = initHeading,
+            headingRad = wrapPi(initTrack + initCrabRad),
+            trackRad = initTrack,
+            crabDeg = if (weatherAutoAdjust) initLeg.crabAngleDeg.toFloat() else 0f,
+            airspeedMs = initAirspeed,
+            groundSpeedMs = (initAirspeed - (initLeg.headwindKmh / 3.6).toFloat()).coerceAtLeast(3f),
+            crosswindKmh = initLeg.crosswindKmh.toFloat(),
+            headwindKmh = initLeg.headwindKmh.toFloat(),
             pitchRad = 0f,
             rollRad = 0f,
             rotorSpinRad = 0f,
+            simTimeSec = 0f,
             targetWpIdx = if (wps.size > 1) 1 else 0,
             distToTargetM = dist,
             stage2Active = false,
@@ -215,7 +253,6 @@ internal fun Sim3DTab(
         )
     }
 
-    // Rebuild 3D route, sample DEM elevation, and stitch saved offline satellite tiles
     LaunchedEffect(waypoints, offlineMapFile, offlineDemFile, mapRevision) {
         if (waypoints.isEmpty()) {
             simWaypoints = emptyList()
@@ -254,6 +291,9 @@ internal fun Sim3DTab(
     val latestInvertRoll by rememberUpdatedState(invertRoll)
     val latestFlapsEnabled by rememberUpdatedState(wingFlapsEnabled)
     val latestFlapPct by rememberUpdatedState(flapDeployPct)
+    val latestWeather by rememberUpdatedState(weather)
+    val latestWeatherAdj by rememberUpdatedState(weatherAdjustments)
+    val latestAutoAdjust by rememberUpdatedState(weatherAutoAdjust)
     val latestLiveServo by rememberUpdatedState(liveServoEnabled && propRemovedConfirmed && !telemetry.fc.armed)
 
     LaunchedEffect(isPlaying) {
@@ -271,57 +311,106 @@ internal fun Sim3DTab(
 
             val dt = 0.033f * latestSimSpeed
             val cur = flight
+            val simT = cur.simTimeSec + dt
             val targetIdx = cur.targetWpIdx.coerceIn(0, wps.lastIndex)
             val target = wps[targetIdx]
 
             val dx = target.pos.x - cur.pos.x
             val dz = target.pos.z - cur.pos.z
-            val desiredHeading = atan2(dx, dz)
-            val headingErr = wrapPi(desiredHeading - cur.headingRad)
+            val desiredTrackRad = atan2(dx, dz)
+            val desiredTrackDeg = ((Math.toDegrees(desiredTrackRad.toDouble()) + 360.0) % 360.0)
+
+            // Wind vector in world X (East) / Z (North): wind blows TOWARD (windFromDeg + 180)
+            val wxState = latestWeather
+            val windBlowToRad = Math.toRadians((wxState.windFromDeg + 180.0) % 360.0).toFloat()
+            val windSpeedMs = (wxState.windSpeedKmh / 3.6).toFloat()
+            val gustSpreadMs = ((wxState.windGustKmh - wxState.windSpeedKmh).coerceAtLeast(0.0) / 3.6).toFloat()
+            val gustWave = (sin((simT * 1.7f).toDouble()) * 0.55 + sin((simT * 3.9f).toDouble()) * 0.45).toFloat()
+            val instWindMs = (windSpeedMs + gustSpreadMs * 0.45f * gustWave).coerceAtLeast(0f)
+            val windVx = sin(windBlowToRad) * instWindMs
+            val windVz = cos(windBlowToRad) * instWindMs
+
+            // Effective target airspeed (raises automatically by gust margin when Auto-Adjust is ON)
+            val effAirspeed = if (latestAutoAdjust) {
+                (latestAirspeed + latestWeatherAdj.gust_margin_ms.toFloat()).coerceIn(
+                    if (latestFrame.isMultirotor) 6f else 12f,
+                    if (latestFrame.isMultirotor) 22f else 32f
+                )
+            } else {
+                latestAirspeed
+            }
+
+            val legWind = computeLegWindComponents(desiredTrackDeg, wxState, effAirspeed.toDouble())
+            val appliedCrabRad = if (latestAutoAdjust) {
+                Math.toRadians(legWind.crabAngleDeg).toFloat()
+            } else {
+                0f
+            }
+            val commandedHeading = wrapPi(desiredTrackRad + appliedCrabRad)
+            val headingErr = wrapPi(commandedHeading - cur.headingRad)
             val altErr = target.pos.y - cur.pos.y
+
+            // Turbulence buffeting (damped when Computer Auto-Adjust Dynamic High gain is active)
+            val turbIntensity = when (wxState.turbulenceLevel) {
+                "SEVERE" -> 1.0f
+                "MODERATE" -> 0.60f
+                "LIGHT" -> 0.28f
+                else -> 0.06f
+            }
+            val dampingFactor = if (latestAutoAdjust) 0.42f else 1.0f
+            val turbRoll = (sin((simT * 5.3f).toDouble()) * 0.6 + sin((simT * 9.1f).toDouble()) * 0.4).toFloat() * 0.14f * turbIntensity * dampingFactor
+            val turbPitch = (sin((simT * 4.1f + 1.3f).toDouble()) * 0.65 + cos((simT * 7.7f).toDouble()) * 0.35).toFloat() * 0.08f * turbIntensity * dampingFactor
 
             val newRoll: Float
             val newPitch: Float
             val newHeading: Float
-            val nextX: Float
-            val nextY: Float
-            val nextZ: Float
+            val vx: Float
+            val vy: Float
+            val vz: Float
 
             if (latestFrame.isMultirotor) {
-                // Multirotor guidance: yaw smoothly to target, pitch forward to cruise, climb vertically
-                val maxTilt = 0.36f
+                val maxTilt = 0.38f
                 val yawRate = (headingErr * 2.2f).coerceIn(-2.0f, 2.0f)
                 newHeading = wrapPi(cur.headingRad + yawRate * dt)
                 val horizDist = hypot(dx.toDouble(), dz.toDouble()).toFloat().coerceAtLeast(1f)
-                val speed = latestAirspeed.coerceIn(5f, 25f) * min(1f, horizDist / 25f).coerceAtLeast(0.35f)
-                val desiredPitch = (-0.22f * (speed / 15f)).coerceIn(-maxTilt, maxTilt)
-                val desiredRoll = (headingErr * 0.45f).coerceIn(-maxTilt, maxTilt)
+                val cruise = effAirspeed.coerceIn(5f, 22f) * min(1f, horizDist / 25f).coerceAtLeast(0.35f)
+                val desiredPitch = (-0.22f * (cruise / 15f) + turbPitch).coerceIn(-maxTilt, maxTilt)
+                val desiredRoll = (headingErr * 0.45f + turbRoll).coerceIn(-maxTilt, maxTilt)
                 newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 5f)
                 newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 5f)
-                val climbSpeed = (altErr * 0.6f).coerceIn(-5f, 5f)
-                nextX = cur.pos.x + (dx / horizDist) * speed * dt
-                nextZ = cur.pos.z + (dz / horizDist) * speed * dt
-                nextY = (cur.pos.y + climbSpeed * dt).coerceAtLeast(5f)
+                val driftFactor = if (latestAutoAdjust) 0.12f else 0.55f
+                vx = (dx / horizDist) * cruise + windVx * driftFactor
+                vz = (dz / horizDist) * cruise + windVz * driftFactor
+                vy = (altErr * 0.6f).coerceIn(-5f, 5f)
             } else {
-                // Fixed-wing coordinated bank-to-turn + altitude hold
                 val maxBank = 0.72f
-                val desiredRoll = (headingErr * 1.35f).coerceIn(-maxBank, maxBank)
-                newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 4.5f)
-                val speed = latestAirspeed.coerceIn(10f, 35f)
-                val turnRate = ((9.81f * tan(newRoll)) / speed).coerceIn(-1.4f, 1.4f)
+                val rollGain = if (latestAutoAdjust) 1.55f else 1.25f
+                val desiredRoll = (headingErr * rollGain + turbRoll).coerceIn(-maxBank, maxBank)
+                newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 4.8f)
+                val turnRate = ((9.81f * tan(newRoll)) / effAirspeed).coerceIn(-1.45f, 1.45f)
                 newHeading = wrapPi(cur.headingRad + turnRate * dt)
+
                 val maxPitch = 0.35f
-                val desiredPitch = (altErr * 0.025f).coerceIn(-maxPitch, maxPitch)
-                newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 4.0f)
-                nextX = cur.pos.x + speed * cos(newPitch) * sin(newHeading) * dt
-                nextZ = cur.pos.z + speed * cos(newPitch) * cos(newHeading) * dt
-                nextY = (cur.pos.y + speed * sin(newPitch) * dt).coerceAtLeast(5f)
+                val desiredPitch = (altErr * 0.026f + turbPitch).coerceIn(-maxPitch, maxPitch)
+                newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 4.2f)
+
+                val airVx = effAirspeed * cos(newPitch) * sin(newHeading)
+                val airVz = effAirspeed * cos(newPitch) * cos(newHeading)
+                vx = airVx + windVx
+                vz = airVz + windVz
+                vy = effAirspeed * sin(newPitch)
             }
 
+            val nextX = cur.pos.x + vx * dt
+            val nextZ = cur.pos.z + vz * dt
+            val nextY = (cur.pos.y + vy * dt).coerceAtLeast(5f)
             val nextPos = Vec3(nextX, nextY, nextZ)
+            val actualTrackRad = atan2(vx, vz)
+            val actualGroundSpeed = hypot(vx.toDouble(), vz.toDouble()).toFloat()
+
             var nextTargetIdx = targetIdx
             val newDist = hypot((target.pos.x - nextX).toDouble(), (target.pos.z - nextZ).toDouble()).toFloat()
-            val captureRadius = if (latestFrame.isMultirotor) 12f else 22f
+            val captureRadius = if (latestFrame.isMultirotor) 14f else 24f
             if (newDist < captureRadius) {
                 if (targetIdx + 1 < wps.size) {
                     nextTargetIdx = targetIdx + 1
@@ -337,7 +426,7 @@ internal fun Sim3DTab(
                     hypot((wp.pos.x - nextX).toDouble(), (wp.pos.z - nextZ).toDouble()) <= 150.0
             }
 
-            // Compute real-time PWM outputs per FrameType
+            // Servo PWM mixing (includes real-time turbulence counter-deflections!)
             val pNorm = (newPitch / 0.35f).coerceIn(-1f, 1f) * if (latestInvertPitch) -1f else 1f
             val rNorm = (newRoll / 0.72f).coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
             val yNorm = (headingErr / 1.2f).coerceIn(-1f, 1f)
@@ -357,21 +446,20 @@ internal fun Sim3DTab(
                 }
 
                 FrameType.STANDARD_PLANE -> {
-                    ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000) // Aileron
-                    ch3 = (1500f + pNorm * 400f).roundToInt().coerceIn(1000, 2000) // Elevator
-                    ch4 = (1500f + yNorm * 360f).roundToInt().coerceIn(1000, 2000) // Rudder
-                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)                  // Flaps
+                    ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000)
+                    ch3 = (1500f + pNorm * 400f).roundToInt().coerceIn(1000, 2000)
+                    ch4 = (1500f + yNorm * 360f).roundToInt().coerceIn(1000, 2000)
+                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)
                 }
 
                 FrameType.VTAIL_PLANE -> {
-                    ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000)                 // Aileron
-                    ch3 = (1500f + pNorm * 300f + yNorm * 300f).roundToInt().coerceIn(1000, 2000)  // L-VTail
-                    ch4 = (1500f + pNorm * 300f - yNorm * 300f).roundToInt().coerceIn(1000, 2000)  // R-VTail
-                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)                                  // Flaps
+                    ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000)
+                    ch3 = (1500f + pNorm * 300f + yNorm * 300f).roundToInt().coerceIn(1000, 2000)
+                    ch4 = (1500f + pNorm * 300f - yNorm * 300f).roundToInt().coerceIn(1000, 2000)
+                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)
                 }
 
                 FrameType.QUADROTOR -> {
-                    // Gimbal tilt/pan stabilization simulation on Aux CH2/CH3
                     ch2 = (1500f - pNorm * 280f).roundToInt().coerceIn(1000, 2000)
                     ch3 = (1500f + yNorm * 260f).roundToInt().coerceIn(1000, 2000)
                     ch4 = if (s2Active) 1900 else 1100
@@ -381,7 +469,7 @@ internal fun Sim3DTab(
 
             frameCounter += 1
             val nextTrail = if (frameCounter % 3 == 0) {
-                (cur.trail + nextPos).takeLast(80)
+                (cur.trail + nextPos).takeLast(85)
             } else {
                 cur.trail
             }
@@ -389,9 +477,16 @@ internal fun Sim3DTab(
             flight = SimFlightState(
                 pos = nextPos,
                 headingRad = newHeading,
+                trackRad = actualTrackRad,
+                crabDeg = Math.toDegrees(wrapPi(newHeading - actualTrackRad).toDouble()).toFloat(),
+                airspeedMs = effAirspeed,
+                groundSpeedMs = actualGroundSpeed,
+                crosswindKmh = legWind.crosswindKmh.toFloat(),
+                headwindKmh = legWind.headwindKmh.toFloat(),
                 pitchRad = newPitch,
                 rollRad = newRoll,
                 rotorSpinRad = (cur.rotorSpinRad + dt * 22f) % (2f * PI.toFloat()),
+                simTimeSec = simT,
                 targetWpIdx = nextTargetIdx,
                 distToTargetM = newDist,
                 stage2Active = s2Active,
@@ -464,186 +559,240 @@ internal fun Sim3DTab(
     }
 
     Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Left: Interactive 3D Viewport with Draped Offline Satellite + DEM Terrain
-        Box(
+        // Left: Interactive 3D Viewport with Sky, Drifting Clouds, Wind Vectors & Draped Sat+DEM
+        Surface(
+            color = Color.Transparent,
+            shape = RoundedCornerShape(12.dp),
+            border = GlassCardBorder,
             modifier = Modifier
-                .weight(1.45f)
+                .weight(1.42f)
                 .fillMaxHeight()
+                .clip(RoundedCornerShape(12.dp))
                 .clipToBounds()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0xFF0A1424), Color(0xFF142842), Color(0xFF0B111B))
-                    )
-                )
         ) {
-            if (simWaypoints.size < 2) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center).padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Default.Flight, contentDescription = null, tint = Color(0xFF64B5F6), modifier = Modifier.size(36.dp))
-                    Text(
-                        "Mark at least 2 waypoints on the Map tab to fly the 3D simulation.",
-                        color = Color.White,
-                        fontSize = 13.sp
-                    )
-                    Button(onClick = onLoadDemoWaypoints) {
-                        Text("Load 4-Point Demo Route")
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Sky + drifting clouds layer behind the 3D scene
+                AnimatedSkyBackdrop(
+                    weather = weather,
+                    enabled = skyThemeEnabled,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (simWaypoints.size < 2) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .background(Color(0xB80A1829), RoundedCornerShape(12.dp))
+                            .padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Flight, contentDescription = null, tint = Color(0xFF4FC3F7), modifier = Modifier.size(36.dp))
+                        Text(
+                            "Mark at least 2 waypoints on the Map tab to simulate flight & weather impact.",
+                            color = Color.White,
+                            fontSize = 13.sp
+                        )
+                        Button(onClick = onLoadDemoWaypoints) {
+                            Text("Load 4-Point Demo Route")
+                        }
                     }
-                }
-            } else {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(camMode) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                orbitYawDeg = (orbitYawDeg + dragAmount.x * 0.35f) % 360f
-                                orbitPitchDeg = (orbitPitchDeg + dragAmount.y * 0.25f).coerceIn(8f, 82f)
-                                if (camMode == SimCamMode.CHASE) {
-                                    camMode = SimCamMode.ORBIT
+                } else {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(camMode) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    orbitYawDeg = (orbitYawDeg + dragAmount.x * 0.35f) % 360f
+                                    orbitPitchDeg = (orbitPitchDeg + dragAmount.y * 0.25f).coerceIn(8f, 82f)
+                                    if (camMode == SimCamMode.CHASE) {
+                                        camMode = SimCamMode.ORBIT
+                                    }
+                                }
+                            }
+                    ) {
+                        drawSim3DScene(
+                            frameType = frameType,
+                            wps = simWaypoints,
+                            grid = terrainGrid,
+                            satBitmap = if (showSatTexture) satTextureBitmap else null,
+                            satPaint = if (showSatTexture) satPaint else null,
+                            showGridLines = showDemGrid,
+                            showWindVectors = showWindVectors,
+                            weather = weather,
+                            reliefScale = demReliefScale,
+                            flight = flight,
+                            showWingFlaps = wingFlapsEnabled,
+                            camMode = camMode,
+                            orbitYawDeg = orbitYawDeg,
+                            orbitPitchDeg = orbitPitchDeg,
+                            orbitDistScale = orbitDistScale
+                        )
+                    }
+
+                    // Top-Left Camera Mode Bar
+                    Surface(
+                        color = Color(0xCC0A1828),
+                        shape = RoundedCornerShape(10.dp),
+                        border = GlassCardBorder,
+                        modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SimCamMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = camMode == mode,
+                                    onClick = { camMode = mode },
+                                    label = { Text(mode.label, fontSize = 10.sp) },
+                                    modifier = Modifier.height(26.dp)
+                                )
+                            }
+                            if (camMode != SimCamMode.CHASE) {
+                                IconButton(
+                                    onClick = { orbitDistScale = (orbitDistScale * 0.82f).coerceIn(0.35f, 2.5f) },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Default.ZoomIn, contentDescription = "Zoom in", modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = { orbitDistScale = (orbitDistScale * 1.22f).coerceIn(0.35f, 2.5f) },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Default.ZoomOut, contentDescription = "Zoom out", modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
-                ) {
-                    drawSim3DScene(
-                        frameType = frameType,
-                        wps = simWaypoints,
-                        grid = terrainGrid,
-                        satBitmap = if (showSatTexture) satTextureBitmap else null,
-                        satPaint = if (showSatTexture) satPaint else null,
-                        showGridLines = showDemGrid,
-                        reliefScale = demReliefScale,
-                        flight = flight,
-                        showWingFlaps = wingFlapsEnabled,
-                        camMode = camMode,
-                        orbitYawDeg = orbitYawDeg,
-                        orbitPitchDeg = orbitPitchDeg,
-                        orbitDistScale = orbitDistScale
-                    )
-                }
+                    }
 
-                // Floating Top-Left Camera & Overlay Bar
-                Surface(
-                    color = Color(0xCC0D1117),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    // Top-Right Overlay Toggles + Compact Attitude HUD
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
                     ) {
-                        SimCamMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = camMode == mode,
-                                onClick = { camMode = mode },
-                                label = { Text(mode.label, fontSize = 10.sp) },
-                                modifier = Modifier.height(26.dp)
+                        Surface(
+                            color = Color(0xCC0A1828),
+                            shape = RoundedCornerShape(10.dp),
+                            border = GlassCardBorder
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilterChip(
+                                    selected = showWindVectors,
+                                    onClick = { showWindVectors = !showWindVectors },
+                                    label = { Text("Wind", fontSize = 10.sp) },
+                                    modifier = Modifier.height(24.dp)
+                                )
+                                FilterChip(
+                                    selected = showSatTexture && satTextureBitmap != null,
+                                    enabled = satTextureBitmap != null,
+                                    onClick = { showSatTexture = !showSatTexture },
+                                    label = { Text("Sat", fontSize = 10.sp) },
+                                    modifier = Modifier.height(24.dp)
+                                )
+                                FilterChip(
+                                    selected = showDemGrid,
+                                    onClick = { showDemGrid = !showDemGrid },
+                                    label = { Text("Grid", fontSize = 10.sp) },
+                                    modifier = Modifier.height(24.dp)
+                                )
+                                FilterChip(
+                                    selected = demReliefScale > 1.2f,
+                                    enabled = terrainGrid?.hasRealDem == true,
+                                    onClick = { demReliefScale = if (demReliefScale > 1.2f) 1.0f else 2.0f },
+                                    label = { Text("DEM ${if (demReliefScale > 1.2f) "2x" else "1x"}", fontSize = 10.sp) },
+                                    modifier = Modifier.height(24.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = Color(0xCC0A1828),
+                            shape = RoundedCornerShape(8.dp),
+                            border = GlassCardBorder
+                        ) {
+                            val hdgDeg = ((Math.toDegrees(flight.headingRad.toDouble()) + 360.0) % 360.0)
+                            val trkDeg = ((Math.toDegrees(flight.trackRad.toDouble()) + 360.0) % 360.0)
+                            Column(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                Text(
+                                    text = "ROLL ${Math.toDegrees(flight.rollRad.toDouble()).roundToInt()}° | " +
+                                        "PITCH ${Math.toDegrees(flight.pitchRad.toDouble()).roundToInt()}° | " +
+                                        "HDG ${fmt(hdgDeg, 1)}° (Trk ${fmt(trkDeg, 0)}°)",
+                                    color = Color(0xFFE1F5FE),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "AIR ${fmt(flight.airspeedMs.toDouble(), 1)} m/s | " +
+                                        "GND ${fmt(flight.groundSpeedMs.toDouble(), 1)} m/s | " +
+                                        "TURB ${weather.turbulenceLevel}",
+                                    color = Color(0xFF80DEEA),
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+                    }
+
+                    // Bottom-Left Flight Track Weather & Crab Pill
+                    val baseElev = terrainGrid?.baseElevationM ?: 0f
+                    val targetWp = simWaypoints.getOrNull(flight.targetWpIdx)
+                    val crabSign = if (flight.crabDeg >= 0f) "+" else ""
+                    val windTypeLabel = if (flight.headwindKmh >= 0f) {
+                        "Headwind ${flight.headwindKmh.roundToInt()} km/h"
+                    } else {
+                        "Tailwind ${abs(flight.headwindKmh).roundToInt()} km/h"
+                    }
+                    Surface(
+                        color = Color(0xD40A1828),
+                        shape = RoundedCornerShape(10.dp),
+                        border = GlassCardBorder,
+                        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                            Text(
+                                text = "FLIGHT TRACK WEATHER • ${if (weatherAutoAdjust) "Auto-Crab $crabSign${fmt(flight.crabDeg.toDouble(), 1)}°" else "Auto-Adjust OFF"}",
+                                color = if (weatherAutoAdjust) Color(0xFF4FC3F7) else Color(0xFFFFAB40),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Crosswind ${abs(flight.crosswindKmh).roundToInt()} km/h • $windTypeLabel • " +
+                                    "ALT ${(flight.pos.y + baseElev).roundToInt()}m • WP${targetWp?.seq ?: 0} (${flight.distToTargetM.roundToInt()}m)",
+                                color = Color(0xFFE0F2F1),
+                                fontSize = 10.sp
                             )
                         }
-                        if (camMode != SimCamMode.CHASE) {
-                            IconButton(
-                                onClick = { orbitDistScale = (orbitDistScale * 0.82f).coerceIn(0.35f, 2.5f) },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(Icons.Default.ZoomIn, contentDescription = "Zoom in", modifier = Modifier.size(16.dp))
-                            }
-                            IconButton(
-                                onClick = { orbitDistScale = (orbitDistScale * 1.22f).coerceIn(0.35f, 2.5f) },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(Icons.Default.ZoomOut, contentDescription = "Zoom out", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-
-                // Floating Top-Right Terrain Overlay Toggles
-                Surface(
-                    color = Color(0xCC0D1117),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = showSatTexture && satTextureBitmap != null,
-                            enabled = satTextureBitmap != null,
-                            onClick = { showSatTexture = !showSatTexture },
-                            label = { Text("Sat", fontSize = 10.sp) },
-                            modifier = Modifier.height(26.dp)
-                        )
-                        FilterChip(
-                            selected = showDemGrid,
-                            onClick = { showDemGrid = !showDemGrid },
-                            label = { Text("Grid", fontSize = 10.sp) },
-                            modifier = Modifier.height(26.dp)
-                        )
-                        FilterChip(
-                            selected = demReliefScale > 1.2f,
-                            enabled = terrainGrid?.hasRealDem == true,
-                            onClick = { demReliefScale = if (demReliefScale > 1.2f) 1.0f else 2.0f },
-                            label = { Text("DEM ${if (demReliefScale > 1.2f) "2x" else "1x"}", fontSize = 10.sp) },
-                            modifier = Modifier.height(26.dp)
-                        )
-                    }
-                }
-
-                // Floating Bottom-Left Live Flight Attitude & Terrain Status Overlay
-                val baseElev = terrainGrid?.baseElevationM ?: 0f
-                val targetWp = simWaypoints.getOrNull(flight.targetWpIdx)
-                val terrainTag = when {
-                    satTextureBitmap != null && terrainGrid?.hasRealDem == true ->
-                        "SAT Z${terrainGrid?.satZoomUsed} + DEM 3D"
-                    satTextureBitmap != null ->
-                        "SAT Z${terrainGrid?.satZoomUsed} (Save DEM for hills)"
-                    terrainGrid?.hasRealDem == true ->
-                        "DEM 3D (Save Sat for imagery)"
-                    else ->
-                        "Flat Grid (Save on Map tab)"
-                }
-                Surface(
-                    color = Color(0xCC0D1117),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-                        Text(
-                            text = "${aircraftName.ifBlank { frameType.displayName }} (${frameType.shortLabel})  •  " +
-                                "HDG ${((Math.toDegrees(flight.headingRad.toDouble()) + 360.0) % 360.0).roundToInt()}°  •  " +
-                                "R ${Math.toDegrees(flight.rollRad.toDouble()).roundToInt()}° / P ${Math.toDegrees(flight.pitchRad.toDouble()).roundToInt()}°",
-                            color = Color(0xFF80DEEA),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "ALT ${(flight.pos.y + baseElev).roundToInt()}m MSL  •  " +
-                                "WP${targetWp?.seq ?: 0} (${flight.distToTargetM.roundToInt()}m)  •  $terrainTag",
-                            color = if (flight.stage2Active) Color(0xFFFFAB40) else Color(0xFFB0BEC5),
-                            fontSize = 10.sp
-                        )
                     }
                 }
             }
         }
 
-        // Right: Playback, Frame-Adaptive Servo Outputs & Live Bench Streaming
-        Card(modifier = Modifier.weight(1f).fillMaxHeight()) {
+        // Right: Glass Control Panel with 2 Tabs (Weather & Auto-Adjust | Flight & Servos)
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.weight(1f).fillMaxHeight()
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(10.dp),
+                    .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                // Playback + Section Switcher
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Button(
                         onClick = {
@@ -653,16 +802,16 @@ internal fun Sim3DTab(
                             }
                         },
                         enabled = simWaypoints.size >= 2,
-                        modifier = Modifier.weight(1f).height(36.dp),
+                        modifier = Modifier.height(32.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                     ) {
                         Icon(
                             if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (isPlaying) "Pause" else "Fly Sim", fontSize = 12.sp)
+                        Spacer(Modifier.width(3.dp))
+                        Text(if (isPlaying) "Pause" else "Fly", fontSize = 11.sp)
                     }
                     OutlinedButton(
                         onClick = {
@@ -671,138 +820,265 @@ internal fun Sim3DTab(
                             onStatus("3D Simulation reset to WP0")
                         },
                         enabled = simWaypoints.isNotEmpty(),
-                        modifier = Modifier.height(36.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
-                        Icon(Icons.Default.Replay, contentDescription = "Reset", modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Replay, contentDescription = "Reset", modifier = Modifier.size(15.dp))
                     }
+                    Spacer(Modifier.weight(1f))
+                    FilterChip(
+                        selected = rightPanelTab == 0,
+                        onClick = { rightPanelTab = 0 },
+                        label = { Text("Weather", fontSize = 10.sp) },
+                        modifier = Modifier.height(28.dp)
+                    )
+                    FilterChip(
+                        selected = rightPanelTab == 1,
+                        onClick = { rightPanelTab = 1 },
+                        label = { Text("Servos", fontSize = 10.sp) },
+                        modifier = Modifier.height(28.dp)
+                    )
                 }
 
-                // Frame-specific active control outputs
-                Text("Real-Time Outputs (${frameType.displayName})", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                ServoBarRow("CH2 ${frameType.ch2Label}", flight.ch2Pwm, Color(0xFF4FC3F7))
-                ServoBarRow("CH3 ${frameType.ch3Label}", flight.ch3Pwm, Color(0xFF81C784))
+                HorizontalDivider(color = Color(0x3381D4FA))
 
-                if (frameType == FrameType.STANDARD_PLANE || frameType == FrameType.VTAIL_PLANE) {
-                    ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
-                }
-
-                if (!frameType.isMultirotor) {
-                    val flapTitle = if (frameType == FrameType.FLYING_WING) {
-                        "Future Wing Flaps (CH4/CH5)"
-                    } else {
-                        "Wing Flaps (CH5)"
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                if (rightPanelTab == 0) {
+                    // Weather Impact & Computer Adjustments View
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(flapTitle, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = wingFlapsEnabled,
-                            onCheckedChange = { enabled ->
-                                wingFlapsEnabled = enabled
-                                if (!enabled) flapDeployPct = 0f
-                            }
-                        )
-                    }
-
-                    if (wingFlapsEnabled) {
-                        Text("Flap Deflection: ${flapDeployPct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                        Slider(
-                            value = flapDeployPct,
-                            onValueChange = { flapDeployPct = it },
-                            valueRange = 0f..100f,
-                            modifier = Modifier.height(28.dp)
-                        )
-                        if (frameType == FrameType.FLYING_WING) {
-                            ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
+                        val hazardColor = when (weatherAdjustments.hazard_index) {
+                            "EXTREME" -> Color(0xFFEF5350)
+                            "HIGH" -> Color(0xFFFFA726)
+                            "MODERATE" -> Color(0xFFFFEE58)
+                            else -> Color(0xFF66BB6A)
                         }
-                        ServoBarRow("CH5 ${frameType.ch5Label}", flight.ch5Pwm, Color(0xFFFF8A65))
+
+                        // Expected Weather at Track
+                        Surface(
+                            color = Color(0x66122942),
+                            shape = RoundedCornerShape(8.dp),
+                            border = GlassCardBorder,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("EXPECTED WEATHER AT TRACK", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF81D4FA))
+                                    Spacer(Modifier.weight(1f))
+                                    Text(weather.source, fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Text(
+                                    "Wind: ${fmt(weather.windSpeedKmh, 1)} km/h from ${weather.windFromDeg.roundToInt()}° ${compassDir(weather.windFromDeg)}  •  Gusts ${fmt(weather.windGustKmh, 0)} km/h",
+                                    fontSize = 11.sp
+                                )
+                                Text(
+                                    "Sky: ${weatherCodeSummary(weather.weatherCode)} (${weather.cloudCoverPct}%)  •  Turb: ${weather.turbulenceLevel}",
+                                    fontSize = 11.sp
+                                )
+                                val daSign = if (weatherAdjustments.density_alt_delta_m >= 0) "+" else ""
+                                Text(
+                                    "Temp: ${fmt(weather.tempC, 1)}°C  •  ${fmt(weather.pressureHpa, 0)} hPa  •  Density Alt $daSign${weatherAdjustments.density_alt_delta_m}m",
+                                    fontSize = 11.sp
+                                )
+                                Text(
+                                    "Hazard Index: ${weatherAdjustments.hazard_index} (Limit < ${weatherAdjustments.gust_failsafe_limit_kmh.roundToInt()} km/h)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = hazardColor
+                                )
+                            }
+                        }
+
+                        // Computer Auto-Adjustments
+                        Surface(
+                            color = Color(0x66122942),
+                            shape = RoundedCornerShape(8.dp),
+                            border = GlassCardBorder,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = if (weatherAutoAdjust) "COMPUTER AUTO-ADJUSTMENTS (ACTIVE)" else "COMPUTER AUTO-ADJUSTMENTS (OFF)",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        color = if (weatherAutoAdjust) Color(0xFF80DEEA) else Color(0xFFFFAB40),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Switch(
+                                        checked = weatherAutoAdjust,
+                                        onCheckedChange = onWeatherAutoAdjustChange
+                                    )
+                                }
+                                val crabStr = if (weatherAdjustments.recommended_crab_deg >= 0) "+${fmt(weatherAdjustments.recommended_crab_deg, 1)}°" else "${fmt(weatherAdjustments.recommended_crab_deg, 1)}°"
+                                val steerHdg = ((weatherAdjustments.track_heading_deg + weatherAdjustments.recommended_crab_deg + 360.0) % 360.0)
+                                Text("• Crosswind Crab: $crabStr (Steer ${fmt(steerHdg, 1)}° for Track ${fmt(weatherAdjustments.track_heading_deg, 0)}°)", fontSize = 10.sp)
+                                Text("• Airspeed Target: ${fmt(weatherAdjustments.target_airspeed_ms, 1)} m/s (+${fmt(weatherAdjustments.gust_margin_ms, 1)} m/s gust margin)", fontSize = 10.sp)
+                                Text("• Autopilot Gain: ${weatherAdjustments.autopilot_gain_mode} (Roll/Pitch Damping)", fontSize = 10.sp)
+                                Text("• Motor Power Comp: +${fmt(weatherAdjustments.motor_power_comp_pct, 1)}% (Density Alt + Headwind)", fontSize = 10.sp)
+                                Text(
+                                    "• Failsafe Rule: ${weatherAdjustments.failsafe_action} (Gusts ${fmt(weather.windGustKmh, 0)} / ${weatherAdjustments.gust_failsafe_limit_kmh.roundToInt()} km/h)",
+                                    fontSize = 10.sp,
+                                    color = if (weatherAdjustments.failsafe_action == "ABORT_OR_RTL") Color(0xFFEF5350) else Color(0xFF81C784)
+                                )
+                            }
+                        }
+
+                        // Action Buttons
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = onPushWeatherToComputer,
+                                modifier = Modifier.weight(1f).height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("Apply to Computer", fontSize = 10.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenWeatherOverride,
+                                modifier = Modifier.weight(1f).height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("Manual Override", fontSize = 10.sp, maxLines = 1)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onRefreshWeather,
+                            modifier = Modifier.fillMaxWidth().height(32.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Fetch Live Track Forecast (Open-Meteo 80m)", fontSize = 10.sp, maxLines = 1)
+                        }
                     }
                 } else {
-                    ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
-                }
+                    // Servos, Bench Output & Flight Tuning View
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text("Real-Time Outputs (${frameType.displayName})", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        ServoBarRow("CH2 ${frameType.ch2Label}", flight.ch2Pwm, Color(0xFF4FC3F7))
+                        ServoBarRow("CH3 ${frameType.ch3Label}", flight.ch3Pwm, Color(0xFF81C784))
 
-                HorizontalDivider()
+                        if (frameType == FrameType.STANDARD_PLANE || frameType == FrameType.VTAIL_PLANE) {
+                            ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
+                        }
 
-                // Hardware-in-the-Loop Servo Streaming Toggle
-                Text("Live Servo Output (Bench)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(26.dp)) {
-                    Checkbox(
-                        checked = propRemovedConfirmed,
-                        onCheckedChange = {
-                            propRemovedConfirmed = it
-                            if (!it) liveServoEnabled = false
-                        },
-                        enabled = !telemetry.fc.armed
-                    )
-                    Text(
-                        "Propeller(s) removed (bench test only)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFFB74D)
-                    )
-                }
+                        if (!frameType.isMultirotor) {
+                            val flapTitle = if (frameType == FrameType.FLYING_WING) {
+                                "Future Wing Flaps (CH4/CH5)"
+                            } else {
+                                "Wing Flaps (CH5)"
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Text(flapTitle, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = wingFlapsEnabled,
+                                    onCheckedChange = { enabled ->
+                                        wingFlapsEnabled = enabled
+                                        if (!enabled) flapDeployPct = 0f
+                                    }
+                                )
+                            }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Send live PWM to Computer",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(lastServoTxStatus, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (wingFlapsEnabled) {
+                                Text("Flap Deflection: ${flapDeployPct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                                Slider(
+                                    value = flapDeployPct,
+                                    onValueChange = { flapDeployPct = it },
+                                    valueRange = 0f..100f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                                if (frameType == FrameType.FLYING_WING) {
+                                    ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
+                                }
+                                ServoBarRow("CH5 ${frameType.ch5Label}", flight.ch5Pwm, Color(0xFFFF8A65))
+                            }
+                        } else {
+                            ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
+                        }
+
+                        HorizontalDivider(color = Color(0x3381D4FA))
+
+                        Text("Live Servo Output (Bench)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(26.dp)) {
+                            Checkbox(
+                                checked = propRemovedConfirmed,
+                                onCheckedChange = {
+                                    propRemovedConfirmed = it
+                                    if (!it) liveServoEnabled = false
+                                },
+                                enabled = !telemetry.fc.armed
+                            )
+                            Text(
+                                "Propeller(s) removed (bench test only)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFFFB74D)
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Send live PWM to Computer", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                Text(lastServoTxStatus, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = liveServoEnabled,
+                                onCheckedChange = { enabled ->
+                                    liveServoEnabled = enabled
+                                    lastServoTxStatus = if (enabled) "Streaming on Fly..." else "Stopped"
+                                },
+                                enabled = propRemovedConfirmed && !telemetry.fc.armed
+                            )
+                        }
+
+                        HorizontalDivider(color = Color(0x3381D4FA))
+
+                        Text("Base Speed: ${airspeedMs.roundToInt()} m/s  •  Sim: ${fmt(simSpeed.toDouble(), 1)}x", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Slider(
+                                value = airspeedMs,
+                                onValueChange = { airspeedMs = it },
+                                valueRange = if (frameType.isMultirotor) 5f..22f else 12f..28f,
+                                modifier = Modifier.weight(1f).height(28.dp)
+                            )
+                            listOf(0.5f, 1f, 2f).forEach { spd ->
+                                FilterChip(
+                                    selected = abs(simSpeed - spd) < 0.05f,
+                                    onClick = { simSpeed = spd },
+                                    label = { Text("${spd}x", fontSize = 10.sp) },
+                                    modifier = Modifier.height(26.dp)
+                                )
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                            FilterChip(
+                                selected = invertPitch,
+                                onClick = { invertPitch = !invertPitch },
+                                label = { Text("Inv Pitch", fontSize = 10.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                            FilterChip(
+                                selected = invertRoll,
+                                onClick = { invertRoll = !invertRoll },
+                                label = { Text("Inv Roll", fontSize = 10.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                            FilterChip(
+                                selected = loopRoute,
+                                onClick = { loopRoute = !loopRoute },
+                                label = { Text("Loop", fontSize = 10.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                        }
                     }
-                    Switch(
-                        checked = liveServoEnabled,
-                        onCheckedChange = { enabled ->
-                            liveServoEnabled = enabled
-                            lastServoTxStatus = if (enabled) "Streaming on Fly..." else "Stopped"
-                        },
-                        enabled = propRemovedConfirmed && !telemetry.fc.armed
-                    )
-                }
-
-                HorizontalDivider()
-
-                // Flight & Mix Tuning
-                Text("Speed: ${airspeedMs.roundToInt()} m/s  •  Sim: ${fmt(simSpeed.toDouble(), 1)}x", style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Slider(
-                        value = airspeedMs,
-                        onValueChange = { airspeedMs = it },
-                        valueRange = if (frameType.isMultirotor) 5f..25f else 12f..30f,
-                        modifier = Modifier.weight(1f).height(28.dp)
-                    )
-                    listOf(0.5f, 1f, 2f).forEach { spd ->
-                        FilterChip(
-                            selected = abs(simSpeed - spd) < 0.05f,
-                            onClick = { simSpeed = spd },
-                            label = { Text("${spd}x", fontSize = 10.sp) },
-                            modifier = Modifier.height(26.dp)
-                        )
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    FilterChip(
-                        selected = invertPitch,
-                        onClick = { invertPitch = !invertPitch },
-                        label = { Text("Inv Pitch", fontSize = 10.sp) },
-                        modifier = Modifier.height(28.dp)
-                    )
-                    FilterChip(
-                        selected = invertRoll,
-                        onClick = { invertRoll = !invertRoll },
-                        label = { Text("Inv Roll", fontSize = 10.sp) },
-                        modifier = Modifier.height(28.dp)
-                    )
-                    FilterChip(
-                        selected = loopRoute,
-                        onClick = { loopRoute = !loopRoute },
-                        label = { Text("Loop", fontSize = 10.sp) },
-                        modifier = Modifier.height(28.dp)
-                    )
                 }
             }
         }
@@ -821,7 +1097,7 @@ private fun ServoBarRow(label: String, pwm: Int, barColor: Color) {
             modifier = Modifier
                 .fillMaxWidth()
                 .height(7.dp)
-                .background(Color(0xFF263238), RoundedCornerShape(4.dp))
+                .background(Color(0xFF1D354A), RoundedCornerShape(4.dp))
         ) {
             Box(
                 modifier = Modifier
@@ -1060,6 +1336,8 @@ private fun DrawScope.drawSim3DScene(
     satBitmap: Bitmap?,
     satPaint: AndroidPaint?,
     showGridLines: Boolean,
+    showWindVectors: Boolean,
+    weather: FlightWeather,
     reliefScale: Float,
     flight: SimFlightState,
     showWingFlaps: Boolean,
@@ -1100,9 +1378,9 @@ private fun DrawScope.drawSim3DScene(
 
     val (camPos, camTarget) = when (camMode) {
         SimCamMode.CHASE -> {
-            val back = Vec3(sin(flight.headingRad), 0f, cos(flight.headingRad))
-            val pos = planeVisPos - back * 62f + Vec3(0f, 24f, 0f)
-            val tgt = planeVisPos + forwardPlane * 38f
+            val back = Vec3(sin(flight.trackRad), 0f, cos(flight.trackRad))
+            val pos = planeVisPos - back * 64f + Vec3(0f, 24f, 0f)
+            val tgt = planeVisPos + forwardPlane * 36f
             Pair(pos, tgt)
         }
 
@@ -1224,13 +1502,13 @@ private fun DrawScope.drawSim3DScene(
                 val hRatio = (q.avgHeight / maxH).coerceIn(0f, 1f)
                 val fill = if (grid.hasRealDem) {
                     Color(
-                        red = 0.12f + 0.36f * hRatio,
-                        green = 0.30f + 0.28f * (1f - abs(hRatio - 0.35f)),
-                        blue = 0.20f + 0.14f * (1f - hRatio),
-                        alpha = 0.85f
+                        red = 0.14f + 0.34f * hRatio,
+                        green = 0.34f + 0.24f * (1f - abs(hRatio - 0.35f)),
+                        blue = 0.24f + 0.14f * (1f - hRatio),
+                        alpha = 0.78f
                     )
                 } else {
-                    Color(0xAA162632)
+                    Color(0x99162D42)
                 }
                 val path = Path().apply {
                     moveTo(q.p00.x, q.p00.y)
@@ -1244,7 +1522,7 @@ private fun DrawScope.drawSim3DScene(
         }
 
         if (showGridLines) {
-            val lineAlpha = if (satBitmap != null) 0.24f else 0.45f
+            val lineAlpha = if (satBitmap != null) 0.22f else 0.42f
             for (iz in 0 until n) {
                 for (ix in 0 until n) {
                     val idx = iz * n + ix
@@ -1254,11 +1532,11 @@ private fun DrawScope.drawSim3DScene(
                         Color(
                             red = 0.30f + 0.55f * hRatio,
                             green = 0.78f - 0.20f * hRatio,
-                            blue = 0.45f,
+                            blue = 0.48f,
                             alpha = lineAlpha
                         )
                     } else {
-                        Color(0xFF4DB6AC).copy(alpha = lineAlpha)
+                        Color(0xFF4FC3F7).copy(alpha = lineAlpha)
                     }
                     if (ix + 1 < n) {
                         projGrid[idx + 1]?.let { pR ->
@@ -1275,7 +1553,46 @@ private fun DrawScope.drawSim3DScene(
         }
     }
 
-    // 2. Draw 3D Waypoint Pillars & Connected Flight Route
+    // 2. Draw 3D Animated Wind Streamline Arrows along the Flight Corridor
+    if (showWindVectors && weather.windSpeedKmh >= 3.0) {
+        val windToRad = Math.toRadians((weather.windFromDeg + 180.0) % 360.0).toFloat()
+        val windDir = Vec3(sin(windToRad), 0f, cos(windToRad))
+        val windPerp = Vec3(cos(windToRad), 0f, -sin(windToRad))
+        val arrowLen = (24f + weather.windSpeedKmh.toFloat() * 0.9f).coerceIn(24f, 65f)
+        val windColor = when {
+            weather.windGustKmh >= 42.0 -> Color(0xCCFF7043)
+            weather.windSpeedKmh >= 22.0 -> Color(0xCCE1F5FE)
+            else -> Color(0x99B3E5FC)
+        }
+        val travel = ((flight.simTimeSec * (weather.windSpeedKmh.toFloat() * 0.9f)) % 60f) - 30f
+        for (lane in -2..2) {
+            val basePt = planeVisPos + windPerp * (lane * 28f) + windDir * travel + Vec3(0f, 8f, 0f)
+            val tailP = project(basePt - windDir * (arrowLen * 0.5f))
+            val tipP = project(basePt + windDir * (arrowLen * 0.5f))
+            if (tailP != null && tipP != null) {
+                drawLine(
+                    color = windColor,
+                    start = Offset(tailP.x, tailP.y),
+                    end = Offset(tipP.x, tipP.y),
+                    strokeWidth = 2.4f,
+                    cap = StrokeCap.Round
+                )
+                // Arrowhead chevron in screen space
+                val dx2 = tipP.x - tailP.x
+                val dy2 = tipP.y - tailP.y
+                val len2 = hypot(dx2.toDouble(), dy2.toDouble()).toFloat().coerceAtLeast(1f)
+                val ux = dx2 / len2
+                val uy = dy2 / len2
+                val headSize = 8f
+                val leftWing = Offset(tipP.x - ux * headSize - uy * headSize * 0.55f, tipP.y - uy * headSize + ux * headSize * 0.55f)
+                val rightWing = Offset(tipP.x - ux * headSize + uy * headSize * 0.55f, tipP.y - uy * headSize - ux * headSize * 0.55f)
+                drawLine(windColor, Offset(tipP.x, tipP.y), leftWing, strokeWidth = 2.2f, cap = StrokeCap.Round)
+                drawLine(windColor, Offset(tipP.x, tipP.y), rightWing, strokeWidth = 2.2f, cap = StrokeCap.Round)
+            }
+        }
+    }
+
+    // 3. Draw 3D Waypoint Pillars & Connected Flight Route
     for (i in wps.indices) {
         val wp = wps[i]
         val wpGroundY = scaledGroundY(wp.groundY)
@@ -1318,7 +1635,7 @@ private fun DrawScope.drawSim3DScene(
         }
     }
 
-    // 3. Draw Aircraft Flight Trail
+    // 4. Draw Aircraft Flight Trail
     if (flight.trail.size >= 2) {
         for (i in 1 until flight.trail.size) {
             val pA = flight.trail[i - 1]
@@ -1339,7 +1656,7 @@ private fun DrawScope.drawSim3DScene(
         }
     }
 
-    // 4. Draw Ground Shadow Directly Underneath the Aircraft
+    // 5. Draw Ground Shadow & Crab Heading Vector
     val shadowP = project(Vec3(flight.pos.x, scaledGroundY(planeGround), flight.pos.z))
     val planeCenterP = project(planeVisPos)
     if (shadowP != null && planeCenterP != null) {
@@ -1352,7 +1669,19 @@ private fun DrawScope.drawSim3DScene(
         drawCircle(Color(0xBB000000), radius = 7.5f, center = Offset(shadowP.x, shadowP.y))
     }
 
-    // 5. Draw Frame-Specific 3D Aircraft + Animated Control Surfaces
+    // Show nose heading vector (amber) vs ground track vector (cyan) when crabbing into crosswind
+    if (abs(flight.crabDeg) >= 2.0f && planeCenterP != null) {
+        val noseTip = project(planeVisPos + Vec3(sin(flight.headingRad), 0f, cos(flight.headingRad)) * 22f)
+        val trackTip = project(planeVisPos + Vec3(sin(flight.trackRad), 0f, cos(flight.trackRad)) * 26f)
+        if (trackTip != null) {
+            drawLine(Color(0xCC00E5FF), Offset(planeCenterP.x, planeCenterP.y), Offset(trackTip.x, trackTip.y), strokeWidth = 2.5f)
+        }
+        if (noseTip != null) {
+            drawLine(Color(0xEEFFCA28), Offset(planeCenterP.x, planeCenterP.y), Offset(noseTip.x, noseTip.y), strokeWidth = 2.5f)
+        }
+    }
+
+    // 6. Draw Frame-Specific 3D Aircraft + Animated Control Surfaces
     val planeScale = if (camMode == SimCamMode.CHASE) 1.0f else (routeSpan / 260f).coerceIn(1.0f, 3.2f)
     fun localToWorld(lx: Float, ly: Float, lz: Float): Vec3 {
         val sx = lx * planeScale
@@ -1395,7 +1724,6 @@ private fun DrawScope.drawSim3DScene(
     }
 
     if (frameType == FrameType.QUADROTOR) {
-        // Quadrotor X-Frame
         val arms = listOf(
             Pair(localToWorld(-4.6f, 0f, 4.6f), localToWorld(4.6f, 0f, -4.6f)),
             Pair(localToWorld(4.6f, 0f, 4.6f), localToWorld(-4.6f, 0f, -4.6f))
@@ -1416,7 +1744,6 @@ private fun DrawScope.drawSim3DScene(
         )
         drawPoly3D(body, Color(0xEE42A5F5), Color.White)
 
-        // 4 Rotor Discs + Spinning Blades
         val rotorCenters = listOf(
             Triple(-4.6f, 0.6f, 4.6f),
             Triple(4.6f, 0.6f, 4.6f),
@@ -1441,7 +1768,7 @@ private fun DrawScope.drawSim3DScene(
         return
     }
 
-    // Fixed-Wing Frames (Flying Wing, Standard Plane, V-Tail)
+    // Fixed-Wing Frames
     val leftWing = listOf(
         localToWorld(-0.9f, 0f, 2.2f),
         localToWorld(-8.5f, 0.3f, -1.2f),
@@ -1457,26 +1784,30 @@ private fun DrawScope.drawSim3DScene(
     drawPoly3D(leftWing, Color(0xEE42A5F5), Color.White)
     drawPoly3D(rightWing, Color(0xEE42A5F5), Color.White)
 
-    // Optional Wing Flaps
     if (showWingFlaps) {
-        val flapDrop = -((flight.ch5Pwm - 1500f).let { abs(it) } / 400f).coerceIn(0f, 1f) * 1.4f
-        val leftFlap = listOf(
-            localToWorld(-1.2f, 0f, -1.8f),
-            localToWorld(-5.0f, 0.2f, -2.4f),
-            localToWorld(-5.0f, 0.2f + flapDrop, -3.6f),
-            localToWorld(-1.2f, flapDrop, -3.0f)
+        val flapDrop = -(abs(flight.ch5Pwm - 1500f) / 400f).coerceIn(0f, 1f) * 1.4f
+        drawPoly3D(
+            listOf(
+                localToWorld(-1.2f, 0f, -1.8f),
+                localToWorld(-5.0f, 0.2f, -2.4f),
+                localToWorld(-5.0f, 0.2f + flapDrop, -3.6f),
+                localToWorld(-1.2f, flapDrop, -3.0f)
+            ),
+            Color(0xEEFFB74D),
+            Color.White
         )
-        val rightFlap = listOf(
-            localToWorld(1.2f, 0f, -1.8f),
-            localToWorld(5.0f, 0.2f, -2.4f),
-            localToWorld(5.0f, 0.2f + flapDrop, -3.6f),
-            localToWorld(1.2f, flapDrop, -3.0f)
+        drawPoly3D(
+            listOf(
+                localToWorld(1.2f, 0f, -1.8f),
+                localToWorld(5.0f, 0.2f, -2.4f),
+                localToWorld(5.0f, 0.2f + flapDrop, -3.6f),
+                localToWorld(1.2f, flapDrop, -3.0f)
+            ),
+            Color(0xEEFF8A65),
+            Color.White
         )
-        drawPoly3D(leftFlap, Color(0xEEFFB74D), Color.White)
-        drawPoly3D(rightFlap, Color(0xEEFF8A65), Color.White)
     }
 
-    // Fuselage Spine & Nose Cone
     val fuselage = listOf(
         localToWorld(0f, 0.2f, 7.5f),
         localToWorld(1.1f, 0f, 2.5f),
@@ -1522,7 +1853,6 @@ private fun DrawScope.drawSim3DScene(
         }
 
         FrameType.STANDARD_PLANE -> {
-            // Wing Ailerons (CH2)
             val ailDefl = ((flight.ch2Pwm - 1500f) / 500f) * 1.2f
             drawPoly3D(
                 listOf(
@@ -1544,7 +1874,6 @@ private fun DrawScope.drawSim3DScene(
                 Color(0xEEFF7043),
                 Color.White
             )
-            // Horizontal Elevator (CH3)
             val elevDefl = ((flight.ch3Pwm - 1500f) / 500f) * 1.4f
             drawPoly3D(
                 listOf(
@@ -1556,7 +1885,6 @@ private fun DrawScope.drawSim3DScene(
                 Color(0xEE66BB6A),
                 Color.White
             )
-            // Vertical Rudder (CH4)
             val rudDefl = ((flight.ch4Pwm - 1500f) / 500f) * 1.4f
             drawPoly3D(
                 listOf(
@@ -1592,7 +1920,6 @@ private fun DrawScope.drawSim3DScene(
                 Color(0xEE4FC3F7),
                 Color.White
             )
-            // Angled V-Tail Surfaces (CH3 L-VTail, CH4 R-VTail)
             val lVDefl = ((flight.ch3Pwm - 1500f) / 500f) * 1.3f
             val rVDefl = ((flight.ch4Pwm - 1500f) / 500f) * 1.3f
             drawPoly3D(
