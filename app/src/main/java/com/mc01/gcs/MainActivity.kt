@@ -17,7 +17,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.ViewGroup
+import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -171,7 +173,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9 ($packageName)"
+            userAgentValue = "GS/0.9.1 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -2420,40 +2422,41 @@ private fun VisionStage2Tab(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black),
                     contentAlignment = Alignment.Center
                 ) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.loadWithOverviewMode = true
-                                settings.useWideViewPort = true
-                                settings.mediaPlaybackRequiresUserGesture = false
-                                setBackgroundColor(AndroidColor.BLACK)
-                                webViewRef = this
-                            }
-                        },
-                        update = { view ->
-                            val isWebRtc = streamProfile == VideoStreamProfile.WEBRTC
-                            view.settings.javaScriptEnabled = isWebRtc
-                            view.settings.domStorageEnabled = isWebRtc
-                            val targetKey = "${streamProfile.name}:${activeStreamUrl ?: "BLANK"}"
-                            if (targetKey != loadedStreamKey) {
-                                loadedStreamKey = targetKey
-                                if (activeStreamUrl == null) {
-                                    view.stopLoading()
-                                    view.loadUrl("about:blank")
-                                } else if (isWebRtc) {
+                    if (activeStreamUrl != null && streamProfile != VideoStreamProfile.WEBRTC) {
+                        // Native OkHttp MJPEG player (immune to Android WebView black-screen / viewport bugs)
+                        MjpegStreamView(
+                            streamUrl = activeStreamUrl,
+                            mainHandler = mainHandler,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (activeStreamUrl != null && streamProfile == VideoStreamProfile.WEBRTC) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    webViewClient = WebViewClient()
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.loadWithOverviewMode = true
+                                    settings.useWideViewPort = true
+                                    settings.mediaPlaybackRequiresUserGesture = false
+                                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                    setBackgroundColor(AndroidColor.BLACK)
+                                    webViewRef = this
+                                }
+                            },
+                            update = { view ->
+                                val targetKey = "WEBRTC:$activeStreamUrl"
+                                if (targetKey != loadedStreamKey) {
+                                    loadedStreamKey = targetKey
                                     view.loadUrl(activeStreamUrl)
-                                } else {
-                                    val html = "<html><body style='margin:0;background:#000;display:flex;align-items:center;justify-content:center;height:100vh;'><img src='$activeStreamUrl' style='max-width:100%;max-height:100%;object-fit:contain;' /></body></html>"
-                                    view.loadDataWithBaseURL(apiClient.baseUrl(), html, "text/html", "utf-8", null)
                                 }
                             }
-                        }
-                    )
+                        )
+                    }
 
                     if (telemetry.fc.armed && allowMidFlightVideo && streamEnabled) {
                         Surface(
@@ -2961,7 +2964,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9")
+                            .header("User-Agent", "GS/0.9.1")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3090,7 +3093,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9")
+                            .header("User-Agent", "GS/0.9.1")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
