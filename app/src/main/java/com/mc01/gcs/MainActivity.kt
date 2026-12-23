@@ -90,6 +90,7 @@ private const val KEY_FRAME_TYPE = "frame_type"
 private const val KEY_AIRCRAFT_NAME = "aircraft_name"
 private const val KEY_LINK_PROFILE = "link_profile"
 private const val KEY_WIFI_HOST = "wifi_host"
+private const val KEY_USB_HOST = "usb_host"
 private const val KEY_CELL_4G_HOST = "cell_4g_host"
 private const val KEY_WEBRTC_PORT = "webrtc_port"
 private const val KEY_AUTO_RECONNECT = "auto_reconnect"
@@ -173,7 +174,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.1 ($packageName)"
+            userAgentValue = "GS/0.9.2 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -248,6 +249,7 @@ private fun GroundStationApp(
     var aircraftName by remember { mutableStateOf(prefs.getString(KEY_AIRCRAFT_NAME, "Aircraft-1") ?: "Aircraft-1") }
     var linkProfile by remember { mutableStateOf(LinkProfile.fromStored(prefs.getString(KEY_LINK_PROFILE, null))) }
     var wifiHost by remember { mutableStateOf(prefs.getString(KEY_WIFI_HOST, "192.168.4.1:8000") ?: "192.168.4.1:8000") }
+    var usbHost by remember { mutableStateOf(prefs.getString(KEY_USB_HOST, "127.0.0.1:8000") ?: "127.0.0.1:8000") }
     var cell4gHost by remember { mutableStateOf(prefs.getString(KEY_CELL_4G_HOST, "100.64.0.1:8000") ?: "100.64.0.1:8000") }
     var webrtcPortText by remember { mutableStateOf(prefs.getString(KEY_WEBRTC_PORT, "8889") ?: "8889") }
     var autoReconnect by remember { mutableStateOf(prefs.getBoolean(KEY_AUTO_RECONNECT, true)) }
@@ -258,7 +260,7 @@ private fun GroundStationApp(
     var apiClient by remember { mutableStateOf(initialClient) }
     var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
     var telemetry by remember { mutableStateOf(TelemetryPacket()) }
-    var statusMessage by remember { mutableStateOf("Disconnected — connect to Computer Wi-Fi or 4G VPN") }
+    var statusMessage by remember { mutableStateOf("Disconnected — connect via USB, Wi-Fi, or 4G VPN") }
     var selectedTab by remember { mutableStateOf(GcsTab.HUD) }
 
     // Shared mission, map & flight-track weather state
@@ -285,7 +287,11 @@ private fun GroundStationApp(
         )
     }
 
-    val activeHost = if (linkProfile == LinkProfile.WIFI) wifiHost else cell4gHost
+    val activeHost = when (linkProfile) {
+        LinkProfile.WIFI -> wifiHost
+        LinkProfile.USB -> usbHost
+        LinkProfile.CELL_4G -> cell4gHost
+    }
 
     fun postStatus(msg: String) {
         mainHandler.post { statusMessage = msg }
@@ -329,12 +335,19 @@ private fun GroundStationApp(
     }
 
     fun updateActiveHost(value: String) {
-        if (linkProfile == LinkProfile.WIFI) {
-            wifiHost = value
-            prefs.edit().putString(KEY_WIFI_HOST, value).apply()
-        } else {
-            cell4gHost = value
-            prefs.edit().putString(KEY_CELL_4G_HOST, value).apply()
+        when (linkProfile) {
+            LinkProfile.WIFI -> {
+                wifiHost = value
+                prefs.edit().putString(KEY_WIFI_HOST, value).apply()
+            }
+            LinkProfile.USB -> {
+                usbHost = value
+                prefs.edit().putString(KEY_USB_HOST, value).apply()
+            }
+            LinkProfile.CELL_4G -> {
+                cell4gHost = value
+                prefs.edit().putString(KEY_CELL_4G_HOST, value).apply()
+            }
         }
     }
 
@@ -402,7 +415,11 @@ private fun GroundStationApp(
     fun switchLinkProfile(nextProfile: LinkProfile) {
         linkProfile = nextProfile
         prefs.edit().putString(KEY_LINK_PROFILE, nextProfile.name).apply()
-        val targetHost = if (nextProfile == LinkProfile.WIFI) wifiHost else cell4gHost
+        val targetHost = when (nextProfile) {
+            LinkProfile.WIFI -> wifiHost
+            LinkProfile.USB -> usbHost
+            LinkProfile.CELL_4G -> cell4gHost
+        }
         reconnect(targetHost, nextProfile)
     }
 
@@ -927,8 +944,11 @@ private fun HudTab(
                         onValueChange = onHostChange,
                         label = {
                             Text(
-                                if (linkProfile == LinkProfile.WIFI) "Computer Wi-Fi Host:Port"
-                                else "Computer 4G / VPN Host:Port"
+                                when (linkProfile) {
+                                    LinkProfile.WIFI -> "Computer Wi-Fi Host:Port"
+                                    LinkProfile.USB -> "Computer USB Host:Port (127.0.0.1:8000)"
+                                    LinkProfile.CELL_4G -> "Computer 4G / VPN Host:Port"
+                                }
                             )
                         },
                         singleLine = true,
@@ -2964,7 +2984,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.1")
+                            .header("User-Agent", "GS/0.9.2")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3093,7 +3113,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.1")
+                            .header("User-Agent", "GS/0.9.2")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

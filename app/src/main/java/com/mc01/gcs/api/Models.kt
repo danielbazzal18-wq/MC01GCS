@@ -71,6 +71,7 @@ enum class FrameType(
 
 enum class LinkProfile(val label: String, val shortLabel: String) {
     WIFI("Local Wi-Fi", "Wi-Fi"),
+    USB("USB Cable", "USB"),
     CELL_4G("4G / VPN", "4G");
 
     companion object {
