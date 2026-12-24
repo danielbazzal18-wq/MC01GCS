@@ -97,6 +97,13 @@ private const val KEY_AUTO_RECONNECT = "auto_reconnect"
 private const val KEY_ALLOW_MIDFLIGHT_VIDEO = "allow_midflight_video"
 private const val KEY_SKY_THEME = "sky_theme_enabled"
 private const val KEY_WEATHER_AUTO_ADJUST = "weather_auto_adjust"
+private const val KEY_APPROACH_MODE = "approach_mode"
+private const val KEY_S2_HANDOFF_ALT_M = "s2_handoff_alt_m"
+private const val KEY_CAPTURE_ALT_M = "capture_alt_m"
+private const val KEY_GLIDE_SLOPE_DEG = "glide_slope_deg"
+private const val KEY_APPROACH_SPEED_MS = "approach_speed_ms"
+private const val KEY_MOTOR_CUT_DIST_M = "motor_cut_dist_m"
+private const val KEY_MIN_GO_AROUND_ALT_M = "min_go_around_alt_m"
 
 private enum class MapLayerMode(val label: String) {
     SATELLITE("SAT"),
@@ -174,7 +181,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.3 ($packageName)"
+            userAgentValue = "GS/0.9.4 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -256,6 +263,19 @@ private fun GroundStationApp(
     var allowMidFlightVideo by remember { mutableStateOf(prefs.getBoolean(KEY_ALLOW_MIDFLIGHT_VIDEO, false)) }
     var skyThemeEnabled by remember { mutableStateOf(prefs.getBoolean(KEY_SKY_THEME, true)) }
     var weatherAutoAdjust by remember { mutableStateOf(prefs.getBoolean(KEY_WEATHER_AUTO_ADJUST, true)) }
+    var approachConfig by remember {
+        mutableStateOf(
+            ApproachConfig(
+                approachMode = ApproachMode.fromStored(prefs.getString(KEY_APPROACH_MODE, null)),
+                handoffAltM = prefs.getInt(KEY_S2_HANDOFF_ALT_M, 35).coerceIn(15, 120),
+                captureAltM = prefs.getFloat(KEY_CAPTURE_ALT_M, 3.0f).toDouble().coerceIn(1.0, 20.0),
+                glideSlopeDeg = prefs.getFloat(KEY_GLIDE_SLOPE_DEG, 10.0f).toDouble().coerceIn(5.0, 22.0),
+                approachSpeedMs = prefs.getFloat(KEY_APPROACH_SPEED_MS, 15.0f).toDouble().coerceIn(10.0, 26.0),
+                motorCutDistM = prefs.getInt(KEY_MOTOR_CUT_DIST_M, 12).coerceIn(0, 45),
+                minGoAroundAltM = prefs.getInt(KEY_MIN_GO_AROUND_ALT_M, 18).coerceIn(5, 60)
+            )
+        )
+    }
 
     var apiClient by remember { mutableStateOf(initialClient) }
     var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
@@ -295,6 +315,19 @@ private fun GroundStationApp(
 
     fun postStatus(msg: String) {
         mainHandler.post { statusMessage = msg }
+    }
+
+    fun updateApproachConfig(next: ApproachConfig) {
+        approachConfig = next
+        prefs.edit()
+            .putString(KEY_APPROACH_MODE, next.approachMode.name)
+            .putInt(KEY_S2_HANDOFF_ALT_M, next.handoffAltM)
+            .putFloat(KEY_CAPTURE_ALT_M, next.captureAltM.toFloat())
+            .putFloat(KEY_GLIDE_SLOPE_DEG, next.glideSlopeDeg.toFloat())
+            .putFloat(KEY_APPROACH_SPEED_MS, next.approachSpeedMs.toFloat())
+            .putInt(KEY_MOTOR_CUT_DIST_M, next.motorCutDistM)
+            .putInt(KEY_MIN_GO_AROUND_ALT_M, next.minGoAroundAltM)
+            .apply()
     }
 
     fun refreshTrackWeather() {
@@ -567,6 +600,8 @@ private fun GroundStationApp(
                         satProvider = satProvider,
                         weather = flightWeather,
                         weatherAdjustments = weatherAdjustments,
+                        approachConfig = approachConfig,
+                        onApproachConfigChange = ::updateApproachConfig,
                         onRefreshWeather = ::refreshTrackWeather,
                         onOpenWeatherOverride = { showWeatherDialog = true },
                         onSelectLayerMode = ::selectLayerMode,
@@ -601,6 +636,8 @@ private fun GroundStationApp(
                         },
                         webrtcPortText = webrtcPortText,
                         onWebRtcPortChange = ::updateWebRtcPort,
+                        approachConfig = approachConfig,
+                        onApproachConfigChange = ::updateApproachConfig,
                         isTabVisible = true,
                         onStatus = ::postStatus
                     )
@@ -626,15 +663,18 @@ private fun GroundStationApp(
                         onRefreshWeather = ::refreshTrackWeather,
                         onOpenWeatherOverride = { showWeatherDialog = true },
                         onPushWeatherToComputer = ::pushWeatherToComputer,
+                        approachConfig = approachConfig,
+                        onApproachConfigChange = ::updateApproachConfig,
                         onLoadDemoWaypoints = {
                             val c = lastMapCenter
+                            val s2Alt = approachConfig.handoffAltM
                             waypoints = listOf(
                                 Waypoint(0, c.latitude, c.longitude, 75, "NAV"),
-                                Waypoint(1, c.latitude + 0.0022, c.longitude + 0.0014, 95, "NAV"),
-                                Waypoint(2, c.latitude + 0.0020, c.longitude + 0.0042, 85, "STAGE2_HANDOFF"),
-                                Waypoint(3, c.latitude - 0.0005, c.longitude + 0.0028, 70, "NAV")
+                                Waypoint(1, c.latitude + 0.0022, c.longitude + 0.0014, 80, "NAV"),
+                                Waypoint(2, c.latitude + 0.0020, c.longitude + 0.0042, s2Alt, "STAGE2_HANDOFF"),
+                                Waypoint(3, c.latitude - 0.0005, c.longitude + 0.0028, 65, "NAV")
                             )
-                            postStatus("Loaded 4-point demo route for 3D Sim")
+                            postStatus("Loaded 4-point demo route (S2 Handoff @ ${s2Alt}m AGL)")
                         },
                         onStatus = ::postStatus
                     )
@@ -1125,6 +1165,8 @@ private fun MapTab(
     satProvider: SatelliteProvider,
     weather: FlightWeather,
     weatherAdjustments: WeatherAdjustmentPayload,
+    approachConfig: ApproachConfig,
+    onApproachConfigChange: (ApproachConfig) -> Unit,
     onRefreshWeather: () -> Unit,
     onOpenWeatherOverride: () -> Unit,
     onSelectLayerMode: (MapLayerMode) -> Unit,
@@ -1155,6 +1197,7 @@ private fun MapTab(
 
     val latestWaypoints by rememberUpdatedState(waypoints)
     val latestCruiseAlt by rememberUpdatedState(cruiseAltText)
+    val latestS2HandoffAlt by rememberUpdatedState(approachConfig.handoffAltM)
     val latestNextAction by rememberUpdatedState(nextAction)
     val latestOnWaypointsChange by rememberUpdatedState(onWaypointsChange)
     val latestDemFile by rememberUpdatedState(offlineDemFile)
@@ -1403,7 +1446,7 @@ private fun MapTab(
                     val tapOverlay = MapEventsOverlay(object : MapEventsReceiver {
                         override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
                             if (p != null) {
-                                val alt = latestCruiseAlt.toIntOrNull() ?: 80
+                                val alt = if (latestNextAction == "STAGE2_HANDOFF") latestS2HandoffAlt else (latestCruiseAlt.toIntOrNull() ?: 80)
                                 val updated = latestWaypoints + Waypoint(
                                     seq = latestWaypoints.size,
                                     lat = p.latitude,
@@ -1801,7 +1844,7 @@ private fun MapTab(
                                 modifier = Modifier.height(28.dp)
                             )
                             Spacer(Modifier.weight(1f))
-                            Text("${cruiseAltText.ifEmpty { "80" }}m", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("${if (nextAction == "STAGE2_HANDOFF") approachConfig.handoffAltM else (cruiseAltText.toIntOrNull() ?: 80)}m", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (nextAction == "STAGE2_HANDOFF") Color(0xFFFFAB40) else Color.White)
                         }
 
                         if (waypoints.isEmpty()) {
@@ -2053,14 +2096,29 @@ private fun MapTab(
 
                             HorizontalDivider(color = Color(0x3381D4FA))
 
-                            OutlinedTextField(
-                                value = cruiseAltText,
-                                onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
-                                label = { Text("Waypoint Altitude (m AGL)") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = cruiseAltText,
+                                    onValueChange = { cruiseAltText = it.filter(Char::isDigit) },
+                                    label = { Text("Cruise Alt (m)") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = approachConfig.handoffAltM.toString(),
+                                    onValueChange = { raw ->
+                                        val v = raw.filter(Char::isDigit).toIntOrNull()
+                                        if (v != null) {
+                                            onApproachConfigChange(approachConfig.copy(handoffAltM = v.coerceIn(15, 120)))
+                                        }
+                                    },
+                                    label = { Text("S2 Alt (m)") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                             OutlinedTextField(
                                 value = mapFileName,
                                 onValueChange = onMapFileNameChange,
@@ -2304,6 +2362,8 @@ private fun VisionStage2Tab(
     onAllowMidFlightVideoChange: (Boolean) -> Unit,
     webrtcPortText: String,
     onWebRtcPortChange: (String) -> Unit,
+    approachConfig: ApproachConfig,
+    onApproachConfigChange: (ApproachConfig) -> Unit,
     isTabVisible: Boolean,
     onStatus: (String) -> Unit
 ) {
@@ -2663,6 +2723,80 @@ private fun VisionStage2Tab(
                     }
                 }
 
+                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), color = Color(0x3381D4FA))
+
+                Text("Approach on Detection (Net Recovery)", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF81D4FA))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ApproachMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = approachConfig.approachMode == m,
+                            onClick = { onApproachConfigChange(approachConfig.copy(approachMode = m)) },
+                            label = { Text(m.label, fontSize = 10.sp, maxLines = 1) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    "S2 Search Alt: ${approachConfig.handoffAltM} m  •  Glide Slope: ${fmt(approachConfig.glideSlopeDeg, 0)}°",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Slider(
+                        value = approachConfig.handoffAltM.toFloat(),
+                        onValueChange = { onApproachConfigChange(approachConfig.copy(handoffAltM = it.roundToInt())) },
+                        valueRange = 15f..100f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    Slider(
+                        value = approachConfig.glideSlopeDeg.toFloat(),
+                        onValueChange = { onApproachConfigChange(approachConfig.copy(glideSlopeDeg = it.roundToInt().toDouble())) },
+                        valueRange = 5f..20f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+
+                Text(
+                    "Net Center Alt: ${fmt(approachConfig.captureAltM, 1)} m  •  Approach Spd: ${fmt(approachConfig.approachSpeedMs, 0)} m/s",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Slider(
+                        value = approachConfig.captureAltM.toFloat(),
+                        onValueChange = {
+                            val snapped = (it * 2f).roundToInt() / 2.0
+                            onApproachConfigChange(approachConfig.copy(captureAltM = snapped))
+                        },
+                        valueRange = 1f..15f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    Slider(
+                        value = approachConfig.approachSpeedMs.toFloat(),
+                        onValueChange = { onApproachConfigChange(approachConfig.copy(approachSpeedMs = it.roundToInt().toDouble())) },
+                        valueRange = 10f..24f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+
+                Text(
+                    "Motor Cut Dist: ${if (approachConfig.motorCutDistM == 0) "OFF" else "${approachConfig.motorCutDistM} m"}  •  Go-Around Floor: ${approachConfig.minGoAroundAltM} m",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Slider(
+                        value = approachConfig.motorCutDistM.toFloat(),
+                        onValueChange = { onApproachConfigChange(approachConfig.copy(motorCutDistM = it.roundToInt())) },
+                        valueRange = 0f..35f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    Slider(
+                        value = approachConfig.minGoAroundAltM.toFloat(),
+                        onValueChange = { onApproachConfigChange(approachConfig.copy(minGoAroundAltM = it.roundToInt())) },
+                        valueRange = 6f..40f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+
                 Button(
                     onClick = {
                         val classes = targetClassesText
@@ -2682,7 +2816,14 @@ private fun VisionStage2Tab(
                                 handoff_radius_m = handoffRadius.toIntOrNull() ?: 150,
                                 lost_target_action = lostTargetAction,
                                 cam_mode = s2CamMode,
-                                reapproach_offset_m = (reapproachOffsetText.toIntOrNull() ?: 130).coerceIn(60, 260)
+                                reapproach_offset_m = (reapproachOffsetText.toIntOrNull() ?: 130).coerceIn(60, 260),
+                                handoff_alt_m = approachConfig.handoffAltM,
+                                approach_mode = approachConfig.approachMode.name,
+                                capture_alt_m = approachConfig.captureAltM,
+                                glide_slope_deg = approachConfig.glideSlopeDeg,
+                                approach_speed_ms = approachConfig.approachSpeedMs,
+                                motor_cut_dist_m = approachConfig.motorCutDistM,
+                                min_go_around_alt_m = approachConfig.minGoAroundAltM
                             )
                         )
                         apiClient.updateVisionConfig(cfg) { ok, body ->
@@ -3010,7 +3151,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.3")
+                            .header("User-Agent", "GS/0.9.4")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3139,7 +3280,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.3")
+                            .header("User-Agent", "GS/0.9.4")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

@@ -40,10 +40,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mc01.gcs.api.ApproachConfig
+import com.mc01.gcs.api.ApproachMode
 import com.mc01.gcs.api.ComputerApiClient
 import com.mc01.gcs.api.FlightWeather
 import com.mc01.gcs.api.FrameType
+import com.mc01.gcs.api.Stage1Config
+import com.mc01.gcs.api.Stage2Config
 import com.mc01.gcs.api.TelemetryPacket
+import com.mc01.gcs.api.VisionConfig
 import com.mc01.gcs.api.Waypoint
 import com.mc01.gcs.api.WeatherAdjustmentPayload
 import kotlinx.coroutines.delay
@@ -66,7 +71,9 @@ private enum class SimDetectStage(val label: String) {
     DUAL_SCAN("DUAL_SCAN"),
     DOWN_REAPPROACH("DOWN_REAPPROACH"),
     STAGE2_FRONT("STAGE2_FRONT"),
-    STAGE2_COAST("STAGE2_COAST")
+    STAGE2_COAST("STAGE2_COAST"),
+    GO_AROUND("GO_AROUND"),
+    NET_CAPTURED("NET_CAPTURED")
 }
 
 private data class Vec3(val x: Float, val y: Float, val z: Float) {
@@ -116,6 +123,7 @@ private data class BuiltScene3D(
 private data class VirtualTargetState(
     val enabled: Boolean = false,
     val pos: Vec3 = Vec3(0f, 0f, 0f),
+    val approachHeadingRad: Float = 0f,
     val label: String = "Virtual Target",
     val hideUntilSimTime: Float = 0f
 )
@@ -147,6 +155,9 @@ private data class SimFlightState(
     val reapproachPhase: String = "IDLE", // "OUTBOUND", "INBOUND", "IDLE"
     val distToVirtualTargetM: Float = 0f,
     val detectSteerBearingErrDeg: Float = 0f,
+    val motorCutActive: Boolean = false,
+    val captureAglM: Float = 0f,
+    val orbitAngleRad: Float = 0f,
     val ch2Pwm: Int = 1500,
     val ch3Pwm: Int = 1500,
     val ch4Pwm: Int = 1500,
@@ -186,6 +197,8 @@ internal fun Sim3DTab(
     onRefreshWeather: () -> Unit,
     onOpenWeatherOverride: () -> Unit,
     onPushWeatherToComputer: () -> Unit,
+    approachConfig: ApproachConfig,
+    onApproachConfigChange: (ApproachConfig) -> Unit,
     onLoadDemoWaypoints: () -> Unit,
     onStatus: (String) -> Unit
 ) {
@@ -305,6 +318,7 @@ internal fun Sim3DTab(
         virtualTarget = VirtualTargetState(
             enabled = true,
             pos = Vec3(tx, ty, tz),
+            approachHeadingRad = hdg,
             label = presetLabel,
             hideUntilSimTime = 0f
         )
@@ -314,7 +328,9 @@ internal fun Sim3DTab(
             frontConsecHits = 0,
             downConsecHits = 0,
             reapproachOutboundPos = null,
-            reapproachPhase = "IDLE"
+            reapproachPhase = "IDLE",
+            motorCutActive = false,
+            captureAglM = 0f
         )
         if (!isPlaying && simWaypoints.size >= 2) {
             isPlaying = true
@@ -368,6 +384,7 @@ internal fun Sim3DTab(
     val latestS2Mode by rememberUpdatedState(simS2CamMode)
     val latestReappOffset by rememberUpdatedState(reapproachOffsetM)
     val latestVirtualTarget by rememberUpdatedState(virtualTarget)
+    val latestApproach by rememberUpdatedState(approachConfig)
     val latestLiveServo by rememberUpdatedState(liveServoEnabled && propRemovedConfirmed && !telemetry.fc.armed)
 
     LaunchedEffect(isPlaying) {
@@ -430,7 +447,13 @@ internal fun Sim3DTab(
                 }
             }
 
-            // ---------- 2. Execute 4-State Dual-Camera Handoff State Machine ----------
+            // ---------- 2. Execute Dual-Camera Handoff + Net-Capture Approach State Machine ----------
+            val appCfg = latestApproach
+            val handoffAltF = appCfg.handoffAltM.toFloat()
+            val captureAltF = appCfg.captureAltM.toFloat()
+            val glideSlopeRad = Math.toRadians(appCfg.glideSlopeDeg).toFloat()
+            val cutDistF = appCfg.motorCutDistM.toFloat()
+
             var nextStage = cur.detectStage
             var nextDownPaused = cur.downS2Paused
             var nextFrontHits = cur.frontConsecHits
@@ -438,6 +461,14 @@ internal fun Sim3DTab(
             var nextLastFrontHit = cur.lastFrontHitSimT
             var nextReappOut = cur.reapproachOutboundPos
             var nextReappPhase = cur.reapproachPhase
+            var nextMotorCut = cur.motorCutActive
+            var nextCaptureAgl = cur.captureAglM
+            var nextOrbitAngle = cur.orbitAngleRad
+
+            if (cur.detectStage == SimDetectStage.NET_CAPTURED) {
+                isPlaying = false
+                break
+            }
 
             if (!vTgt.enabled) {
                 nextStage = SimDetectStage.DUAL_SCAN
@@ -446,16 +477,32 @@ internal fun Sim3DTab(
                 nextDownHits = 0
                 nextReappOut = null
                 nextReappPhase = "IDLE"
+                nextMotorCut = false
+            } else if (cur.detectStage == SimDetectStage.GO_AROUND) {
+                nextMotorCut = false
+                nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                // Climb back up to handoff search altitude before resuming scan
+                if (aglM >= handoffAltF - 4f) {
+                    nextStage = SimDetectStage.DUAL_SCAN
+                }
             } else if (frontSees) {
                 nextFrontHits += 1
                 nextDownHits = 0
                 nextLastFrontHit = simT
                 if (nextFrontHits >= 2) {
                     nextStage = SimDetectStage.STAGE2_FRONT
-                    nextDownPaused = true // Front camera locked -> pause downward S2 inference!
+                    nextDownPaused = true
                     nextReappOut = null
                     nextReappPhase = "IDLE"
+                    if (appCfg.approachMode == ApproachMode.NET_CAPTURE && cutDistF > 0f && distToVTgt <= cutDistF) {
+                        nextMotorCut = true
+                    }
                 }
+            } else if (cur.motorCutActive && appCfg.approachMode == ApproachMode.NET_CAPTURE) {
+                // Already committed past motor-cut distance: glide straight into the net!
+                nextStage = SimDetectStage.STAGE2_FRONT
+                nextDownPaused = true
+                nextMotorCut = true
             } else {
                 nextFrontHits = 0
                 when (cur.detectStage) {
@@ -464,14 +511,21 @@ internal fun Sim3DTab(
                             nextStage = SimDetectStage.STAGE2_COAST
                             nextDownPaused = true
                         } else {
-                            // Coast expired -> Resume DUAL_SCAN (re-enable downward S2)
-                            nextStage = SimDetectStage.DUAL_SCAN
-                            nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            nextMotorCut = false
+                            if (appCfg.approachMode == ApproachMode.NET_CAPTURE && aglM < handoffAltF - 5f) {
+                                // Lost visual lock during net descent before commit -> safe GO_AROUND climb!
+                                nextStage = SimDetectStage.GO_AROUND
+                                nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            } else {
+                                nextStage = SimDetectStage.DUAL_SCAN
+                                nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            }
                         }
                     }
 
                     SimDetectStage.DOWN_REAPPROACH -> {
-                        nextDownPaused = true // Keep 100% compute on Front camera to catch target inbound
+                        nextDownPaused = true
+                        nextMotorCut = false
                         val outPt = cur.reapproachOutboundPos
                         if (outPt != null && cur.reapproachPhase == "OUTBOUND") {
                             val dOut = hypot((outPt.x - cur.pos.x).toDouble(), (outPt.z - cur.pos.z).toDouble()).toFloat()
@@ -480,7 +534,6 @@ internal fun Sim3DTab(
                             }
                         } else if (cur.reapproachPhase == "INBOUND") {
                             if (distToVTgt < 26f) {
-                                // Passed over target without front camera catching it -> resume scan
                                 nextStage = SimDetectStage.DUAL_SCAN
                                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                                 nextReappOut = null
@@ -490,10 +543,10 @@ internal fun Sim3DTab(
                     }
 
                     SimDetectStage.DUAL_SCAN -> {
+                        nextMotorCut = false
                         if (downSees) {
                             nextDownHits += 1
                             if (nextDownHits >= 2) {
-                                // Compute fixed-wing teardrop outbound point (offset ahead + 48m lateral)
                                 val hdg = cur.headingRad
                                 val fwdX = sin(hdg)
                                 val fwdZ = cos(hdg)
@@ -502,7 +555,8 @@ internal fun Sim3DTab(
                                 val latSign = if ((vTgt.pos.x - cur.pos.x) * rightX + (vTgt.pos.z - cur.pos.z) * rightZ >= 0f) 1f else -1f
                                 val ox = vTgt.pos.x + fwdX * latestReappOffset + rightX * (48f * latSign)
                                 val oz = vTgt.pos.z + fwdZ * latestReappOffset + rightZ * (48f * latSign)
-                                nextReappOut = Vec3(ox, cur.pos.y, oz)
+                                // Descend to configured S2 Handoff Altitude (e.g. 35m) on the teardrop turn!
+                                nextReappOut = Vec3(ox, vTgt.pos.y + handoffAltF, oz)
                                 nextReappPhase = if (latestFrame.isMultirotor) "INBOUND" else "OUTBOUND"
                                 nextStage = SimDetectStage.DOWN_REAPPROACH
                                 nextDownPaused = true
@@ -513,31 +567,53 @@ internal fun Sim3DTab(
                             nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                         }
                     }
+
+                    SimDetectStage.GO_AROUND, SimDetectStage.NET_CAPTURED -> Unit
                 }
             }
 
-            // ---------- 3. Compute Active Guidance Target (Route vs Teardrop vs Front Visual Lock) ----------
+            // ---------- 3. Compute Active Guidance Target (Route vs Teardrop vs Net-Capture / Hold / Orbit) ----------
             val steerTargetPos: Vec3 = when (nextStage) {
                 SimDetectStage.STAGE2_FRONT -> {
-                    // Steer directly onto virtual target with gentle visual descent
-                    val lockAlt = max(vTgt.pos.y + 22f, cur.pos.y - 10f)
-                    Vec3(vTgt.pos.x, lockAlt, vTgt.pos.z)
+                    when (appCfg.approachMode) {
+                        ApproachMode.NET_CAPTURE -> {
+                            val glideAgl = (captureAltF + distToVTgt * tan(glideSlopeRad)).coerceIn(captureAltF, handoffAltF)
+                            Vec3(vTgt.pos.x, vTgt.pos.y + glideAgl, vTgt.pos.z)
+                        }
+
+                        ApproachMode.OVERFLY_HOLD -> {
+                            Vec3(vTgt.pos.x, vTgt.pos.y + handoffAltF, vTgt.pos.z)
+                        }
+
+                        ApproachMode.ORBIT_TARGET -> {
+                            nextOrbitAngle = (cur.orbitAngleRad + dt * 0.45f) % (2f * PI.toFloat())
+                            val orbitR = 55f
+                            Vec3(
+                                vTgt.pos.x + cos(nextOrbitAngle) * orbitR,
+                                vTgt.pos.y + handoffAltF,
+                                vTgt.pos.z + sin(nextOrbitAngle) * orbitR
+                            )
+                        }
+                    }
                 }
 
                 SimDetectStage.DOWN_REAPPROACH -> {
                     if (nextReappPhase == "OUTBOUND" && nextReappOut != null) {
                         nextReappOut
                     } else {
-                        Vec3(vTgt.pos.x, vTgt.pos.y + max(55f, aglM), vTgt.pos.z)
+                        Vec3(vTgt.pos.x, vTgt.pos.y + handoffAltF, vTgt.pos.z)
                     }
                 }
 
+                SimDetectStage.GO_AROUND -> {
+                    cur.pos + Vec3(sin(cur.headingRad) * 140f, handoffAltF + 6f - aglM, cos(cur.headingRad) * 140f)
+                }
+
                 SimDetectStage.STAGE2_COAST -> {
-                    // Hold current heading cleanly during 1.5s grace coast
                     cur.pos + Vec3(sin(cur.headingRad) * 120f, 0f, cos(cur.headingRad) * 120f)
                 }
 
-                SimDetectStage.DUAL_SCAN -> wpTarget.pos
+                SimDetectStage.DUAL_SCAN, SimDetectStage.NET_CAPTURED -> wpTarget.pos
             }
 
             val dx = steerTargetPos.x - cur.pos.x
@@ -555,13 +631,18 @@ internal fun Sim3DTab(
             val windVx = sin(windBlowToRad) * instWindMs
             val windVz = cos(windBlowToRad) * instWindMs
 
+            val baseTargetSpd = if (nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE) {
+                appCfg.approachSpeedMs.toFloat() * if (nextMotorCut) 0.90f else 1.0f
+            } else {
+                latestAirspeed
+            }
             val effAirspeed = if (latestAutoAdjust) {
-                (latestAirspeed + latestWeatherAdj.gust_margin_ms.toFloat()).coerceIn(
-                    if (latestFrame.isMultirotor) 6f else 12f,
+                (baseTargetSpd + latestWeatherAdj.gust_margin_ms.toFloat() * if (nextStage == SimDetectStage.STAGE2_FRONT) 0.5f else 1.0f).coerceIn(
+                    if (latestFrame.isMultirotor) 6f else 10f,
                     if (latestFrame.isMultirotor) 22f else 32f
                 )
             } else {
-                latestAirspeed
+                baseTargetSpd
             }
 
             val legWind = computeLegWindComponents(desiredTrackDeg, wxState, effAirspeed.toDouble())
@@ -632,7 +713,12 @@ internal fun Sim3DTab(
 
             val nextX = cur.pos.x + vx * dt
             val nextZ = cur.pos.z + vz * dt
-            val nextY = (cur.pos.y + vy * dt).coerceAtLeast(planeGroundY + 12f)
+            val floorAgl = if (nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE) {
+                max(1.0f, captureAltF - 0.5f)
+            } else {
+                12f
+            }
+            val nextY = (cur.pos.y + vy * dt).coerceAtLeast(planeGroundY + floorAgl)
             val nextPos = Vec3(nextX, nextY, nextZ)
             val actualTrackRad = atan2(vx, vz)
             val actualGroundSpeed = hypot(vx.toDouble(), vz.toDouble()).toFloat()
@@ -650,11 +736,21 @@ internal fun Sim3DTab(
                 }
             }
 
-            // If we flew directly over the virtual target in STAGE2_FRONT, execute clean re-approach or resume route
+            // Check Net Capture completion or Overfly completion
             if (nextStage == SimDetectStage.STAGE2_FRONT && vTgt.enabled) {
                 val postDist = hypot((vTgt.pos.x - nextX).toDouble(), (vTgt.pos.z - nextZ).toDouble()).toFloat()
-                if (postDist < 18f) {
-                    // Target reached / overflown — hold briefly then loop back or resume route
+                if (appCfg.approachMode == ApproachMode.NET_CAPTURE) {
+                    if (cutDistF > 0f && postDist <= cutDistF) {
+                        nextMotorCut = true
+                    }
+                    if (postDist <= 9.5f) {
+                        nextStage = SimDetectStage.NET_CAPTURED
+                        nextMotorCut = true
+                        nextCaptureAgl = (nextY - vTgt.pos.y).coerceAtLeast(0f)
+                        isPlaying = false
+                        onStatus("NET CAPTURED! Impact @ ${fmt(nextCaptureAgl.toDouble(), 1)}m AGL (Motor cut active)")
+                    }
+                } else if (appCfg.approachMode == ApproachMode.OVERFLY_HOLD && postDist < 18f) {
                     nextStage = SimDetectStage.STAGE2_COAST
                 }
             }
@@ -739,6 +835,9 @@ internal fun Sim3DTab(
                 reapproachPhase = nextReappPhase,
                 distToVirtualTargetM = distToVTgt,
                 detectSteerBearingErrDeg = Math.toDegrees(headingErr.toDouble()).toFloat(),
+                motorCutActive = nextMotorCut,
+                captureAglM = nextCaptureAgl,
+                orbitAngleRad = nextOrbitAngle,
                 ch2Pwm = ch2,
                 ch3Pwm = ch3,
                 ch4Pwm = ch4,
@@ -871,6 +970,7 @@ internal fun Sim3DTab(
                             showCameraFov = showCameraFov,
                             virtualTarget = virtualTarget,
                             simS2CamMode = simS2CamMode,
+                            approachConfig = approachConfig,
                             weather = weather,
                             reliefScale = demReliefScale,
                             flight = flight,
@@ -996,15 +1096,17 @@ internal fun Sim3DTab(
                     // Bottom-Right Live Dual-Cam Detection State Badge (when Virtual Target is active)
                     if (virtualTarget.enabled) {
                         val badgeColor = when (flight.detectStage) {
-                            SimDetectStage.STAGE2_FRONT -> Color(0xE6BF360C)
+                            SimDetectStage.NET_CAPTURED -> Color(0xEB2E7D32)
+                            SimDetectStage.GO_AROUND -> Color(0xEBAD1457)
+                            SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) Color(0xEBC62828) else Color(0xE6BF360C)
                             SimDetectStage.DOWN_REAPPROACH -> Color(0xE67B1FA2)
                             SimDetectStage.STAGE2_COAST -> Color(0xE6E65100)
                             SimDetectStage.DUAL_SCAN -> Color(0xD40A2438)
                         }
-                        val phaseSuffix = if (flight.detectStage == SimDetectStage.DOWN_REAPPROACH) {
-                            " [${flight.reapproachPhase}]"
-                        } else {
-                            ""
+                        val phaseSuffix = when (flight.detectStage) {
+                            SimDetectStage.DOWN_REAPPROACH -> " [${flight.reapproachPhase}]"
+                            SimDetectStage.NET_CAPTURED -> " @ ${fmt(flight.captureAglM.toDouble(), 1)}m"
+                            else -> if (flight.motorCutActive) " [MOTOR CUT]" else ""
                         }
                         Surface(
                             color = badgeColor,
@@ -1022,9 +1124,16 @@ internal fun Sim3DTab(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
                                 )
+                                val subLine = when {
+                                    flight.detectStage == SimDetectStage.NET_CAPTURED ->
+                                        "Net Recovery Complete • Motor Cut 0% THR"
+                                    flight.motorCutActive ->
+                                        "MOTOR CUT ACTIVE (0% THR) • Gliding to ${fmt(approachConfig.captureAltM, 1)}m Net"
+                                    else ->
+                                        "Mode: ${approachConfig.approachMode.shortLabel} • Down S2: ${if (flight.downS2Paused) "PAUSED" else "SCAN"} • Err ${flight.detectSteerBearingErrDeg.roundToInt()}°"
+                                }
                                 Text(
-                                    text = "Down S2: ${if (flight.downS2Paused) "PAUSED (100% Front)" else "SCANNING"} • " +
-                                        "Steer Err: ${flight.detectSteerBearingErrDeg.roundToInt()}°",
+                                    text = subLine,
                                     color = Color(0xFFE1F5FE),
                                     fontSize = 9.sp
                                 )
@@ -1263,6 +1372,8 @@ internal fun Sim3DTab(
                                         Text("DUAL-CAM S2 STATE MACHINE", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF81D4FA))
                                         Spacer(Modifier.weight(1f))
                                         val stColor = when (flight.detectStage) {
+                                            SimDetectStage.NET_CAPTURED -> Color(0xFF66BB6A)
+                                            SimDetectStage.GO_AROUND -> Color(0xFFFF80AB)
                                             SimDetectStage.STAGE2_FRONT -> Color(0xFFFF7043)
                                             SimDetectStage.DOWN_REAPPROACH -> Color(0xFFCE93D8)
                                             SimDetectStage.STAGE2_COAST -> Color(0xFFFFB74D)
@@ -1281,10 +1392,16 @@ internal fun Sim3DTab(
                                         fontSize = 10.sp
                                     )
                                     val steerText = when (flight.detectStage) {
-                                        SimDetectStage.STAGE2_FRONT -> "Steering: FRONT CAM VISUAL LOCK (Err ${flight.detectSteerBearingErrDeg.roundToInt()}°)"
-                                        SimDetectStage.DOWN_REAPPROACH -> "Steering: TEARDROP RE-APPROACH (${flight.reapproachPhase})"
-                                        SimDetectStage.STAGE2_COAST -> "Steering: GRACE COAST (Hold Heading 1.5s)"
-                                        SimDetectStage.DUAL_SCAN -> "Steering: STAGE 1 ROUTE (WP${simWaypoints.getOrNull(flight.targetWpIdx)?.seq ?: 0})"
+                                        SimDetectStage.NET_CAPTURED -> "Captured in Net @ ${fmt(flight.captureAglM.toDouble(), 1)}m AGL (Motor Cut)"
+                                        SimDetectStage.GO_AROUND -> "GO-AROUND: Climbing back to ${approachConfig.handoffAltM}m search alt"
+                                        SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) {
+                                            "MOTOR CUT (0% THR) • Final Glide to ${fmt(approachConfig.captureAltM, 1)}m Net"
+                                        } else {
+                                            "FRONT LOCK (${approachConfig.approachMode.label}) • Err ${flight.detectSteerBearingErrDeg.roundToInt()}°"
+                                        }
+                                        SimDetectStage.DOWN_REAPPROACH -> "TEARDROP RE-APPROACH (${flight.reapproachPhase} @ ${approachConfig.handoffAltM}m)"
+                                        SimDetectStage.STAGE2_COAST -> "GRACE COAST (Hold Heading 1.5s)"
+                                        SimDetectStage.DUAL_SCAN -> "STAGE 1 ROUTE (WP${simWaypoints.getOrNull(flight.targetWpIdx)?.seq ?: 0})"
                                     }
                                     Text(steerText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE1F5FE))
                                 }
@@ -1365,13 +1482,102 @@ internal fun Sim3DTab(
                                 }
                             }
 
-                            Text("Teardrop Re-Approach Offset: ${reapproachOffsetM.roundToInt()} m", style = MaterialTheme.typography.bodySmall)
-                            Slider(
-                                value = reapproachOffsetM,
-                                onValueChange = { reapproachOffsetM = it },
-                                valueRange = 80f..200f,
-                                modifier = Modifier.height(28.dp)
-                            )
+                            Text("Teardrop Offset: ${reapproachOffsetM.roundToInt()} m  •  S2 Alt: ${approachConfig.handoffAltM} m", style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Slider(
+                                    value = reapproachOffsetM,
+                                    onValueChange = { reapproachOffsetM = it },
+                                    valueRange = 80f..200f,
+                                    modifier = Modifier.weight(1f).height(26.dp)
+                                )
+                                Slider(
+                                    value = approachConfig.handoffAltM.toFloat(),
+                                    onValueChange = { onApproachConfigChange(approachConfig.copy(handoffAltM = it.roundToInt())) },
+                                    valueRange = 15f..100f,
+                                    modifier = Modifier.weight(1f).height(26.dp)
+                                )
+                            }
+
+                            HorizontalDivider(color = Color(0x3381D4FA))
+
+                            // Manual Approach-on-Detection (Net Recovery) Tuning
+                            Text("Approach on Detection", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF81D4FA))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                ApproachMode.entries.forEach { m ->
+                                    FilterChip(
+                                        selected = approachConfig.approachMode == m,
+                                        onClick = { onApproachConfigChange(approachConfig.copy(approachMode = m)) },
+                                        label = { Text(m.shortLabel, fontSize = 10.sp) },
+                                        modifier = Modifier.height(26.dp)
+                                    )
+                                }
+                                Spacer(Modifier.weight(1f))
+                                FilledTonalButton(
+                                    onClick = {
+                                        val cfg = VisionConfig(
+                                            stage1 = Stage1Config(),
+                                            stage2 = Stage2Config(
+                                                cam_mode = simS2CamMode.name,
+                                                reapproach_offset_m = reapproachOffsetM.roundToInt(),
+                                                handoff_alt_m = approachConfig.handoffAltM,
+                                                approach_mode = approachConfig.approachMode.name,
+                                                capture_alt_m = approachConfig.captureAltM,
+                                                glide_slope_deg = approachConfig.glideSlopeDeg,
+                                                approach_speed_ms = approachConfig.approachSpeedMs,
+                                                motor_cut_dist_m = approachConfig.motorCutDistM,
+                                                min_go_around_alt_m = approachConfig.minGoAroundAltM
+                                            )
+                                        )
+                                        apiClient.updateVisionConfig(cfg) { ok, body ->
+                                            onStatus(if (ok) "Approach config applied to Computer" else "Config err: $body")
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("Apply → PC", fontSize = 9.sp)
+                                }
+                            }
+
+                            if (approachConfig.approachMode == ApproachMode.NET_CAPTURE) {
+                                Text(
+                                    "Net Alt: ${fmt(approachConfig.captureAltM, 1)}m  •  Glide: ${fmt(approachConfig.glideSlopeDeg, 0)}°  •  Spd: ${fmt(approachConfig.approachSpeedMs, 0)} m/s",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Slider(
+                                        value = approachConfig.captureAltM.toFloat(),
+                                        onValueChange = {
+                                            val snapped = (it * 2f).roundToInt() / 2.0
+                                            onApproachConfigChange(approachConfig.copy(captureAltM = snapped))
+                                        },
+                                        valueRange = 1f..12f,
+                                        modifier = Modifier.weight(1f).height(26.dp)
+                                    )
+                                    Slider(
+                                        value = approachConfig.glideSlopeDeg.toFloat(),
+                                        onValueChange = { onApproachConfigChange(approachConfig.copy(glideSlopeDeg = it.roundToInt().toDouble())) },
+                                        valueRange = 5f..20f,
+                                        modifier = Modifier.weight(1f).height(26.dp)
+                                    )
+                                    Slider(
+                                        value = approachConfig.approachSpeedMs.toFloat(),
+                                        onValueChange = { onApproachConfigChange(approachConfig.copy(approachSpeedMs = it.roundToInt().toDouble())) },
+                                        valueRange = 10f..24f,
+                                        modifier = Modifier.weight(1f).height(26.dp)
+                                    )
+                                }
+                                Text(
+                                    "Motor Cut Dist: ${if (approachConfig.motorCutDistM == 0) "OFF" else "${approachConfig.motorCutDistM} m"}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Slider(
+                                    value = approachConfig.motorCutDistM.toFloat(),
+                                    onValueChange = { onApproachConfigChange(approachConfig.copy(motorCutDistM = it.roundToInt())) },
+                                    valueRange = 0f..35f,
+                                    modifier = Modifier.height(26.dp)
+                                )
+                            }
 
                             HorizontalDivider(color = Color(0x3381D4FA))
 
@@ -1769,6 +1975,7 @@ private fun DrawScope.drawSim3DScene(
     showCameraFov: Boolean,
     virtualTarget: VirtualTargetState,
     simS2CamMode: SimS2CamMode,
+    approachConfig: ApproachConfig,
     weather: FlightWeather,
     reliefScale: Float,
     flight: SimFlightState,
@@ -2073,18 +2280,61 @@ private fun DrawScope.drawSim3DScene(
         }
         drawPoly3D(ringPts, tgtColor.copy(alpha = 0.25f), tgtColor, strokeW = 2.2f)
 
-        if (pBase != null && pTop != null) {
+        val netCenterY = tgtGroundY + approachConfig.captureAltM.toFloat()
+        val pNetCenter = project(Vec3(virtualTarget.pos.x, netCenterY, virtualTarget.pos.z))
+
+        if (approachConfig.approachMode == ApproachMode.NET_CAPTURE) {
+            // Draw 3D Recovery Net upright frame perpendicular to approach bearing
+            val netRight = Vec3(cos(virtualTarget.approachHeadingRad), 0f, -sin(virtualTarget.approachHeadingRad))
+            val netHalfW = 7.0f
+            val netH = max(5.5f, approachConfig.captureAltM.toFloat() * 2.0f)
+            val bl = Vec3(virtualTarget.pos.x, tgtGroundY, virtualTarget.pos.z) - netRight * netHalfW
+            val br = Vec3(virtualTarget.pos.x, tgtGroundY, virtualTarget.pos.z) + netRight * netHalfW
+            val tr = br + Vec3(0f, netH, 0f)
+            val tl = bl + Vec3(0f, netH, 0f)
+
+            val netFill = if (flight.detectStage == SimDetectStage.NET_CAPTURED) Color(0x6666BB6A) else Color(0x44FF7043)
+            val netStroke = if (flight.detectStage == SimDetectStage.NET_CAPTURED) Color(0xFF69F0AE) else Color(0xFFFFAB40)
+            drawPoly3D(listOf(bl, br, tr, tl), netFill, netStroke, strokeW = 2.8f)
+
+            // Draw inner net mesh cross-lines
+            for (k in 1..3) {
+                val frac = k / 4f
+                val mL = project(bl + Vec3(0f, netH * frac, 0f))
+                val mR = project(br + Vec3(0f, netH * frac, 0f))
+                if (mL != null && mR != null) {
+                    drawLine(netStroke.copy(alpha = 0.55f), Offset(mL.x, mL.y), Offset(mR.x, mR.y), strokeWidth = 1.2f)
+                }
+                val vBot = project(bl + netRight * (netHalfW * 2f * frac))
+                val vTop = project(tl + netRight * (netHalfW * 2f * frac))
+                if (vBot != null && vTop != null) {
+                    drawLine(netStroke.copy(alpha = 0.55f), Offset(vBot.x, vBot.y), Offset(vTop.x, vTop.y), strokeWidth = 1.2f)
+                }
+            }
+
+            // Draw ideal glide-slope approach corridor extending back from the net center
+            val appBack = Vec3(-sin(virtualTarget.approachHeadingRad), 0f, -cos(virtualTarget.approachHeadingRad))
+            val glideLen = ((approachConfig.handoffAltM - approachConfig.captureAltM).coerceAtLeast(10.0) /
+                tan(Math.toRadians(approachConfig.glideSlopeDeg)).coerceAtLeast(0.08)).toFloat().coerceIn(40f, 220f)
+            val glideStart = Vec3(virtualTarget.pos.x, netCenterY, virtualTarget.pos.z) +
+                appBack * glideLen + Vec3(0f, (approachConfig.handoffAltM - approachConfig.captureAltM).toFloat().coerceAtLeast(8f), 0f)
+            val pGlideStart = project(glideStart)
+            if (pNetCenter != null && pGlideStart != null) {
+                drawLine(Color(0x9980DEEA), Offset(pGlideStart.x, pGlideStart.y), Offset(pNetCenter.x, pNetCenter.y), strokeWidth = 2.0f)
+            }
+        } else if (pBase != null && pTop != null) {
             drawLine(tgtColor, Offset(pBase.x, pBase.y), Offset(pTop.x, pTop.y), strokeWidth = 3.2f)
             drawCircle(tgtColor, radius = 7.5f, center = Offset(pTop.x, pTop.y))
         }
 
-        // Draw glowing target lock line from aircraft nose to virtual target when Front Camera owns steering
+        // Draw glowing target lock line from aircraft nose to net center / target
         val planeCenter = project(planeVisPos)
-        if (!isHidden && flight.detectStage == SimDetectStage.STAGE2_FRONT && planeCenter != null && pBase != null) {
+        val lockAimP = if (approachConfig.approachMode == ApproachMode.NET_CAPTURE) pNetCenter else pBase
+        if (!isHidden && flight.detectStage == SimDetectStage.STAGE2_FRONT && planeCenter != null && lockAimP != null) {
             drawLine(
-                color = Color(0xEEFF5722),
+                color = if (flight.motorCutActive) Color(0xFFFF1744) else Color(0xEEFF5722),
                 start = Offset(planeCenter.x, planeCenter.y),
-                end = Offset(pBase.x, pBase.y),
+                end = Offset(lockAimP.x, lockAimP.y),
                 strokeWidth = 3.0f,
                 cap = StrokeCap.Round
             )

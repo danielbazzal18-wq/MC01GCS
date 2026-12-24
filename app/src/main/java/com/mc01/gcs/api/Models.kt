@@ -190,6 +190,27 @@ data class Stage1Config(
     val search_window_tiles: Int = 3
 )
 
+enum class ApproachMode(val label: String, val shortLabel: String) {
+    NET_CAPTURE("Net Capture", "NET"),
+    OVERFLY_HOLD("Overfly Hold", "HOLD"),
+    ORBIT_TARGET("Orbit Target", "ORBIT");
+
+    companion object {
+        fun fromStored(value: String?): ApproachMode =
+            entries.firstOrNull { it.name == value } ?: NET_CAPTURE
+    }
+}
+
+data class ApproachConfig(
+    val approachMode: ApproachMode = ApproachMode.NET_CAPTURE,
+    val handoffAltM: Int = 35,
+    val captureAltM: Double = 3.0,
+    val glideSlopeDeg: Double = 10.0,
+    val approachSpeedMs: Double = 15.0,
+    val motorCutDistM: Int = 12,
+    val minGoAroundAltM: Int = 18
+)
+
 data class Stage2Config(
     val conf_threshold: Double = 0.45,
     val iou_threshold: Double = 0.50,
@@ -197,5 +218,12 @@ data class Stage2Config(
     val handoff_radius_m: Int = 150,
     val lost_target_action: String = "RESUME_STAGE1",
     val cam_mode: String = "DUAL",
-    val reapproach_offset_m: Int = 130
+    val reapproach_offset_m: Int = 130,
+    val handoff_alt_m: Int = 35,
+    val approach_mode: String = ApproachMode.NET_CAPTURE.name,
+    val capture_alt_m: Double = 3.0,
+    val glide_slope_deg: Double = 10.0,
+    val approach_speed_ms: Double = 15.0,
+    val motor_cut_dist_m: Int = 12,
+    val min_go_around_alt_m: Int = 18
 )
