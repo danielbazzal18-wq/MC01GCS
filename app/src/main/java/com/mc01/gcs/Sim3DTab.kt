@@ -850,7 +850,7 @@ internal fun Sim3DTab(
                 SimDetectStage.STAGE2_FRONT -> {
                     when (appCfg.approachMode) {
                         ApproachMode.NET_CAPTURE -> {
-                            val glideAgl = (captureAltF + distToVTgt * tan(glideSlopeRad)).coerceIn(captureAltF, handoffAltF)
+                            val glideAgl = (captureAltF + distToVTgt * tan(glideSlopeRad)).coerceIn(captureAltF, max(captureAltF, handoffAltF))
                             Vec3(vTgt.pos.x, vTgt.pos.y + glideAgl, vTgt.pos.z)
                         }
 
@@ -977,7 +977,7 @@ internal fun Sim3DTab(
                 // Autothrottle tries to hold commandedAirspeed; saturates at 100% if motor lacks thrust!
                 val desiredAccel = ((commandedAirspeed - curV).toDouble() * 1.45).coerceIn(-6.5, 14.0)
                 val reqThrustN = (dragN + gravCompN + massKg * desiredAccel).coerceAtLeast(0.0)
-                val actualThrustN = if (nextMotorCut) 0.0 else reqThrustN.coerceIn(0.0, maxAvailThrustN)
+                val actualThrustN = if (nextMotorCut) 0.0 else reqThrustN.coerceIn(0.0, maxAvailThrustN.coerceAtLeast(0.0))
 
                 liveThrottlePct = when {
                     nextMotorCut -> 0

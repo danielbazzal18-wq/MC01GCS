@@ -364,7 +364,7 @@ internal fun AirframeLabTab(
                 lengthMm = m.lengthMm.coerceIn(150, 4000),
                 meanChordMm = m.meanChordMm.coerceIn(30, 800),
                 thicknessPct = m.thicknessPct.coerceIn(6.0, 22.0),
-                sweepDeg = m.sweepDeg.coerceIn(0.0, 48.0)
+                sweepDeg = m.sweepDeg.coerceIn(0.0, 45.0)
             )
             onAirframeSpecChange(updated)
             syncTextFieldsFromSpec(updated)
@@ -502,7 +502,7 @@ internal fun AirframeLabTab(
                                 lengthMm = m.lengthMm.coerceIn(150, 4000),
                                 meanChordMm = m.meanChordMm.coerceIn(30, 800),
                                 thicknessPct = m.thicknessPct.coerceIn(6.0, 22.0),
-                                sweepDeg = m.sweepDeg.coerceIn(0.0, 48.0)
+                                sweepDeg = m.sweepDeg.coerceIn(0.0, 45.0)
                             )
                             onAirframeSpecChange(updated)
                             syncTextFieldsFromSpec(updated)
@@ -1028,19 +1028,19 @@ internal fun AirframeLabTab(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Slider(
-                                    value = airframeSpec.thicknessPct.toFloat(),
+                                    value = airframeSpec.thicknessPct.toFloat().coerceIn(6f, 22f),
                                     onValueChange = { onAirframeSpecChange(airframeSpec.copy(thicknessPct = it.roundToInt().toDouble())) },
                                     valueRange = 6f..22f,
                                     modifier = Modifier.weight(1f).height(26.dp)
                                 )
                                 Slider(
-                                    value = airframeSpec.sweepDeg.toFloat(),
+                                    value = airframeSpec.sweepDeg.toFloat().coerceIn(0f, 45f),
                                     onValueChange = { onAirframeSpecChange(airframeSpec.copy(sweepDeg = it.roundToInt().toDouble())) },
                                     valueRange = 0f..45f,
                                     modifier = Modifier.weight(1f).height(26.dp)
                                 )
                                 Slider(
-                                    value = airframeSpec.cgMacPct.toFloat(),
+                                    value = airframeSpec.cgMacPct.toFloat().coerceIn(18f, 38f),
                                     onValueChange = { onAirframeSpecChange(airframeSpec.copy(cgMacPct = it.roundToInt().toDouble())) },
                                     valueRange = 18f..38f,
                                     modifier = Modifier.weight(1f).height(26.dp)
@@ -1452,7 +1452,9 @@ internal fun computeAirframeAero(
     }
 
     val recCruise = if (canSustain) {
-        (vStall * 1.40).coerceIn(vStall * 1.15, (vMaxLevel * 0.88).coerceAtLeast(vStall * 1.10)).coerceIn(10.0, 58.0)
+        val lo = (vStall * 1.12).coerceIn(10.0, 58.0)
+        val hi = max(lo, (vMaxLevel * 0.88).coerceIn(10.0, 58.0))
+        (vStall * 1.40).coerceIn(lo, hi)
     } else {
         vTopThrust.coerceIn(10.0, 58.0)
     }
@@ -2342,12 +2344,20 @@ private fun parseStlFloatArray(bytes: ByteArray): FloatArray {
         var oi = 0
         for (i in 0 until safeCount) {
             val base = 84 + i * 50
-            out[oi] = bb.getFloat(base + 12); out[oi + 1] = bb.getFloat(base + 16); out[oi + 2] = bb.getFloat(base + 20)
-            out[oi + 3] = bb.getFloat(base + 24); out[oi + 4] = bb.getFloat(base + 28); out[oi + 5] = bb.getFloat(base + 32)
-            out[oi + 6] = bb.getFloat(base + 36); out[oi + 7] = bb.getFloat(base + 40); out[oi + 8] = bb.getFloat(base + 44)
-            oi += 9
+            val ax = bb.getFloat(base + 12); val ay = bb.getFloat(base + 16); val az = bb.getFloat(base + 20)
+            val bx = bb.getFloat(base + 24); val by = bb.getFloat(base + 28); val bz = bb.getFloat(base + 32)
+            val cx = bb.getFloat(base + 36); val cy = bb.getFloat(base + 40); val cz = bb.getFloat(base + 44)
+            if (ax.isFinite() && ay.isFinite() && az.isFinite() &&
+                bx.isFinite() && by.isFinite() && bz.isFinite() &&
+                cx.isFinite() && cy.isFinite() && cz.isFinite()
+            ) {
+                out[oi] = ax; out[oi + 1] = ay; out[oi + 2] = az
+                out[oi + 3] = bx; out[oi + 4] = by; out[oi + 5] = bz
+                out[oi + 6] = cx; out[oi + 7] = cy; out[oi + 8] = cz
+                oi += 9
+            }
         }
-        return out
+        return if (oi == out.size) out else out.copyOf(oi)
     }
 
     // ASCII STL parser
