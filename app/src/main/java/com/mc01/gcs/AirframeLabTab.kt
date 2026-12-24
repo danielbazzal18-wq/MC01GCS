@@ -113,7 +113,7 @@ internal data class AirframeMesh3D(
     val importedMetrics: ImportedCadMetrics? = null
 )
 
-private data class AeroResult(
+internal data class AeroResult(
     val airDensityKgM3: Double,
     val wingAreaM2: Double,
     val aspectRatio: Double,
@@ -130,7 +130,18 @@ private data class AeroResult(
     val isStalled: Boolean,
     val powerMechW: Double,
     val powerElecW: Double,
-    val reynoldsNumber: Double
+    val reynoldsNumber: Double,
+    val thrustToWeight: Double,
+    val staticThrustN: Double,
+    val dynamicThrustN: Double,
+    val propPitchSpeedMs: Double,
+    val maxLevelSpeedMs: Double,
+    val topThrustLimitedSpeedMs: Double,
+    val recommendedCruiseMs: Double,
+    val maxClimbRateMs: Double,
+    val throttleRequiredPct: Double,
+    val canSustainLevelFlight: Boolean,
+    val peakMotorElecW: Double
 )
 
 internal data class StressResult(
@@ -185,8 +196,55 @@ internal data class TestedAirframeProfile(
     val safeApproachMs: Double,
     val ldRatio: Double,
     val maxSafeG: Double,
-    val netStopDistM: Double
+    val netStopDistM: Double,
+    val motorThrustGrams: Int = 1150,
+    val thrustToWeight: Double = 0.85,
+    val staticThrustN: Double = 11.28,
+    val propPitchSpeedMs: Double = 37.3,
+    val maxLevelSpeedMs: Double = 26.0,
+    val topThrustLimitedSpeedMs: Double = 26.0,
+    val maxClimbRateMs: Double = 7.0,
+    val canSustainLevelFlight: Boolean = true
 )
+
+internal fun recomputeTestedProfilePropulsion(
+    profile: TestedAirframeProfile,
+    newThrustGrams: Int,
+    frameType: FrameType,
+    weather: FlightWeather
+): TestedAirframeProfile {
+    val updatedSpec = profile.spec.copy(motorThrustGrams = newThrustGrams.coerceIn(100, 40000))
+    val dummyMesh = AirframeMesh3D(
+        tris = emptyList(),
+        sourceLabel = profile.sourceLabel,
+        halfSpanM = profile.halfSpanM,
+        halfLenM = profile.halfLenM,
+        extractedAreaM2 = profile.wingAreaM2
+    )
+    val aero = computeAirframeAero(
+        spec = updatedSpec,
+        mesh = dummyMesh,
+        frameType = frameType,
+        weather = weather,
+        airspeedMs = profile.recommendedCruiseMs,
+        aoaDeg = 4.0
+    )
+    return profile.copy(
+        spec = updatedSpec,
+        stallSpeedMs = aero.stallSpeedMs,
+        recommendedCruiseMs = aero.recommendedCruiseMs,
+        safeApproachMs = aero.safeApproachMs,
+        ldRatio = aero.ldRatio,
+        motorThrustGrams = updatedSpec.motorThrustGrams,
+        thrustToWeight = aero.thrustToWeight,
+        staticThrustN = aero.staticThrustN,
+        propPitchSpeedMs = aero.propPitchSpeedMs,
+        maxLevelSpeedMs = aero.maxLevelSpeedMs,
+        topThrustLimitedSpeedMs = aero.topThrustLimitedSpeedMs,
+        maxClimbRateMs = aero.maxClimbRateMs,
+        canSustainLevelFlight = aero.canSustainLevelFlight
+    )
+}
 
 private fun buildSimLightweightTris(mesh: AirframeMesh3D, maxSimTris: Int = 1150): List<MeshTri> {
     if (mesh.tris.size <= maxSimTris) return mesh.tris
@@ -258,12 +316,20 @@ internal fun AirframeLabTab(
 
     // Local editable String states so user can freely backspace, clear, and type numbers without cursor fighting!
     var weightText by remember { mutableStateOf(airframeSpec.weightGrams.toString()) }
+    var thrustText by remember { mutableStateOf(airframeSpec.motorThrustGrams.toString()) }
     var spanText by remember { mutableStateOf(airframeSpec.wingspanMm.toString()) }
     var lenText by remember { mutableStateOf(airframeSpec.lengthMm.toString()) }
     var chordText by remember { mutableStateOf(airframeSpec.meanChordMm.toString()) }
 
+    LaunchedEffect(airframeSpec.motorThrustGrams) {
+        if (thrustText.toIntOrNull() != airframeSpec.motorThrustGrams) {
+            thrustText = airframeSpec.motorThrustGrams.toString()
+        }
+    }
+
     fun syncTextFieldsFromSpec(s: AirframeSpec) {
         weightText = s.weightGrams.toString()
+        thrustText = s.motorThrustGrams.toString()
         spanText = s.wingspanMm.toString()
         lenText = s.lengthMm.toString()
         chordText = s.meanChordMm.toString()
@@ -592,7 +658,7 @@ internal fun AirframeLabTab(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Span ${airframeSpec.wingspanMm}mm × Len ${airframeSpec.lengthMm}mm • ${airframeSpec.weightGrams}g • ${airframeSpec.material.label} + ${airframeSpec.spar.label}",
+                            text = "Span ${airframeSpec.wingspanMm}mm • ${airframeSpec.weightGrams}g • Thrust ${airframeSpec.motorThrustGrams}g (T/W ${fmt(airframeSpec.thrustToWeightRatio, 2)})",
                             color = Color(0xFFE0F2F1),
                             fontSize = 10.sp
                         )
@@ -606,7 +672,11 @@ internal fun AirframeLabTab(
                         stressResult.safetyFactor >= 1.0 -> Color(0xE6E65100)
                         else -> Color(0xE6C62828)
                     }
-                    LabViewMode.AERO -> if (aeroResult.isStalled) Color(0xE6C62828) else Color(0xE600695C)
+                    LabViewMode.AERO -> when {
+                        aeroResult.isStalled || !aeroResult.canSustainLevelFlight -> Color(0xE6C62828)
+                        aeroResult.throttleRequiredPct > 95.0 -> Color(0xE6E65100)
+                        else -> Color(0xE600695C)
+                    }
                     LabViewMode.MODEL -> Color(0xD40A1828)
                 }
                 Surface(
@@ -639,17 +709,17 @@ internal fun AirframeLabTab(
                             }
                             LabViewMode.AERO -> {
                                 Text(
-                                    text = if (aeroResult.isStalled) {
-                                        "STALLED (α > ${fmt(aeroResult.alphaStallDeg, 1)}°)"
-                                    } else {
-                                        "L/D ${fmt(aeroResult.ldRatio, 1)} • Vstall ${fmt(aeroResult.stallSpeedMs, 1)} m/s"
+                                    text = when {
+                                        aeroResult.isStalled -> "STALLED (α > ${fmt(aeroResult.alphaStallDeg, 1)}°)"
+                                        !aeroResult.canSustainLevelFlight -> "UNDERPOWERED • Vmax ${fmt(aeroResult.topThrustLimitedSpeedMs, 1)} < Vstall ${fmt(aeroResult.stallSpeedMs, 1)}"
+                                        else -> "Vmax ${fmt(aeroResult.maxLevelSpeedMs, 1)} m/s • Vstall ${fmt(aeroResult.stallSpeedMs, 1)} • T/W ${fmt(aeroResult.thrustToWeight, 2)}"
                                     },
                                     color = Color.White,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Lift ${fmt(aeroResult.liftN, 1)}N / Wt ${fmt(aeroResult.weightN, 1)}N • ${fmt(aeroResult.powerElecW, 0)}W elec",
+                                    text = "L/D ${fmt(aeroResult.ldRatio, 1)} • THR ${fmt(aeroResult.throttleRequiredPct, 0)}% • ROC +${fmt(aeroResult.maxClimbRateMs.coerceAtLeast(0.0), 1)} m/s",
                                     color = Color(0xFFE1F5FE),
                                     fontSize = 9.sp
                                 )
@@ -824,7 +894,7 @@ internal fun AirframeLabTab(
 
                             HorizontalDivider(color = Color(0x3381D4FA))
 
-                            Text("2. Weight & Frame Dimensions ($aircraftName)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
+                            Text("2. Weight, Motor Thrust & Dimensions ($aircraftName)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedTextField(
                                     value = weightText,
@@ -843,6 +913,64 @@ internal fun AirframeLabTab(
                                     modifier = Modifier.weight(1f)
                                 )
                                 OutlinedTextField(
+                                    value = thrustText,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter(Char::isDigit).take(5)
+                                        thrustText = digits
+                                        digits.toIntOrNull()?.let { v ->
+                                            if (v in 100..40000) {
+                                                onAirframeSpecChange(airframeSpec.copy(motorThrustGrams = v))
+                                            }
+                                        }
+                                    },
+                                    label = { Text("Motor Thrust (g)", fontSize = 10.sp) },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            val curTw = airframeSpec.thrustToWeightRatio.toFloat().coerceIn(0.25f, 2.50f)
+                            val twColor = when {
+                                !aeroResult.canSustainLevelFlight -> Color(0xFFFF5252)
+                                airframeSpec.thrustToWeightRatio >= 1.2 -> Color(0xFFFFD54F)
+                                else -> Color(0xFF69F0AE)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "T/W Ratio: ${fmt(airframeSpec.thrustToWeightRatio, 2)}:1",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = twColor
+                                )
+                                Spacer(Modifier.weight(1f))
+                                listOf(0.8, 1.2, 1.6, 2.0).forEach { presetTw ->
+                                    FilterChip(
+                                        selected = abs(airframeSpec.thrustToWeightRatio - presetTw) < 0.06,
+                                        onClick = {
+                                            val nextThrust = (airframeSpec.weightGrams * presetTw).roundToInt().coerceIn(100, 40000)
+                                            thrustText = nextThrust.toString()
+                                            onAirframeSpecChange(airframeSpec.copy(motorThrustGrams = nextThrust))
+                                        },
+                                        label = { Text("${fmt(presetTw, 1)}x", fontSize = 9.sp) },
+                                        modifier = Modifier.height(24.dp)
+                                    )
+                                }
+                            }
+                            Slider(
+                                value = curTw,
+                                onValueChange = { sliderTw ->
+                                    val snappedTw = (sliderTw * 20f).roundToInt() / 20.0
+                                    val nextThrust = (airframeSpec.weightGrams * snappedTw).roundToInt().coerceIn(100, 40000)
+                                    thrustText = nextThrust.toString()
+                                    onAirframeSpecChange(airframeSpec.copy(motorThrustGrams = nextThrust))
+                                },
+                                valueRange = 0.25f..2.50f,
+                                modifier = Modifier.height(26.dp)
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
                                     value = spanText,
                                     onValueChange = { raw ->
                                         val digits = raw.filter(Char::isDigit).take(4)
@@ -858,9 +986,6 @@ internal fun AirframeLabTab(
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     modifier = Modifier.weight(1f)
                                 )
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedTextField(
                                     value = lenText,
                                     onValueChange = { raw ->
@@ -894,6 +1019,8 @@ internal fun AirframeLabTab(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
+
+
 
                             Text(
                                 "Airfoil t/c: ${fmt(airframeSpec.thicknessPct, 0)}%  •  Sweep: ${fmt(airframeSpec.sweepDeg, 0)}°  •  CG: ${fmt(airframeSpec.cgMacPct, 0)}%",
@@ -1057,7 +1184,7 @@ internal fun AirframeLabTab(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("Aerodynamic Flow Test", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
+                            Text("Aerodynamic & Propulsion Test", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
                             Text(
                                 "Airspeed: ${fmt(testAirspeedMs.toDouble(), 1)} m/s (${fmt(testAirspeedMs * 3.6, 0)} km/h)",
                                 style = MaterialTheme.typography.bodySmall
@@ -1065,7 +1192,24 @@ internal fun AirframeLabTab(
                             Slider(
                                 value = testAirspeedMs,
                                 onValueChange = { testAirspeedMs = (it * 2f).roundToInt() / 2f },
-                                valueRange = 8f..35f,
+                                valueRange = 8f..60f,
+                                modifier = Modifier.height(26.dp)
+                            )
+
+                            Text(
+                                "Motor Thrust: ${airframeSpec.motorThrustGrams} g  •  T/W ${fmt(airframeSpec.thrustToWeightRatio, 2)}:1",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (aeroResult.canSustainLevelFlight) Color(0xFFFFD54F) else Color(0xFFFF5252)
+                            )
+                            Slider(
+                                value = airframeSpec.thrustToWeightRatio.toFloat().coerceIn(0.25f, 2.50f),
+                                onValueChange = { sliderTw ->
+                                    val snappedTw = (sliderTw * 20f).roundToInt() / 20.0
+                                    val nextThrust = (airframeSpec.weightGrams * snappedTw).roundToInt().coerceIn(100, 40000)
+                                    thrustText = nextThrust.toString()
+                                    onAirframeSpecChange(airframeSpec.copy(motorThrustGrams = nextThrust))
+                                },
+                                valueRange = 0.25f..2.50f,
                                 modifier = Modifier.height(26.dp)
                             )
 
@@ -1107,7 +1251,22 @@ internal fun AirframeLabTab(
                                         fontSize = 10.sp
                                     )
                                     Text(
-                                        "• Cruise Power: ${fmt(aeroResult.powerMechW, 0)}W mech  (~${fmt(aeroResult.powerElecW, 0)}W battery)",
+                                        "• Propulsion: ${airframeSpec.motorThrustGrams}g (T/W ${fmt(aeroResult.thrustToWeight, 2)}) • Pitch ${fmt(aeroResult.propPitchSpeedMs, 0)} m/s",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFFFD54F)
+                                    )
+                                    Text(
+                                        text = if (aeroResult.canSustainLevelFlight) {
+                                            "• Max Speed: ${fmt(aeroResult.maxLevelSpeedMs, 1)} m/s • Max Climb: +${fmt(aeroResult.maxClimbRateMs.coerceAtLeast(0.0), 1)} m/s"
+                                        } else {
+                                            "• UNDERPOWERED: Max ${fmt(aeroResult.topThrustLimitedSpeedMs, 1)} m/s < Vstall ${fmt(aeroResult.stallSpeedMs, 1)} m/s!"
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (aeroResult.canSustainLevelFlight) Color(0xFF69F0AE) else Color(0xFFFF5252)
+                                    )
+                                    Text(
+                                        "• Throttle @ ${fmt(testAirspeedMs.toDouble(), 0)} m/s: ${if (aeroResult.throttleRequiredPct > 100.0) ">100% (OVER)" else "${fmt(aeroResult.throttleRequiredPct, 0)}%"} • Cruise ${fmt(aeroResult.powerElecW, 0)}W (Peak ${fmt(aeroResult.peakMotorElecW, 0)}W)",
                                         fontSize = 10.sp
                                     )
                                 }
@@ -1115,7 +1274,7 @@ internal fun AirframeLabTab(
 
                             Button(
                                 onClick = {
-                                    val recSpd = aeroResult.safeApproachMs.coerceIn(10.0, 24.0)
+                                    val recSpd = aeroResult.safeApproachMs.coerceIn(10.0, 48.0)
                                     onApplyApproachSpeed(recSpd)
                                     onStatus("Set Net Approach Speed to ${fmt(recSpd, 1)} m/s (1.35x stall)")
                                 },
@@ -1148,7 +1307,6 @@ internal fun AirframeLabTab(
                     onClick = {
                         val simTris = buildSimLightweightTris(activeMesh, maxSimTris = 1150)
                         val maxSafeG = oneGStress.safetyFactor.coerceIn(1.2, 18.0)
-                        val recCruise = (aeroResult.stallSpeedMs * 1.65).coerceIn(12.0, 32.0)
                         val profile = TestedAirframeProfile(
                             sourceLabel = activeMesh.sourceLabel,
                             simTris = simTris,
@@ -1159,11 +1317,19 @@ internal fun AirframeLabTab(
                             aspectRatio = aeroResult.aspectRatio,
                             wingLoadingGDm2 = aeroResult.wingLoadingGDm2,
                             stallSpeedMs = aeroResult.stallSpeedMs,
-                            recommendedCruiseMs = recCruise,
+                            recommendedCruiseMs = aeroResult.recommendedCruiseMs,
                             safeApproachMs = aeroResult.safeApproachMs,
                             ldRatio = aeroResult.ldRatio,
                             maxSafeG = maxSafeG,
-                            netStopDistM = netStopDistM.toDouble()
+                            netStopDistM = netStopDistM.toDouble(),
+                            motorThrustGrams = airframeSpec.motorThrustGrams,
+                            thrustToWeight = aeroResult.thrustToWeight,
+                            staticThrustN = aeroResult.staticThrustN,
+                            propPitchSpeedMs = aeroResult.propPitchSpeedMs,
+                            maxLevelSpeedMs = aeroResult.maxLevelSpeedMs,
+                            topThrustLimitedSpeedMs = aeroResult.topThrustLimitedSpeedMs,
+                            maxClimbRateMs = aeroResult.maxClimbRateMs,
+                            canSustainLevelFlight = aeroResult.canSustainLevelFlight
                         )
                         onDeployToSim3D(profile)
                     },
@@ -1190,7 +1356,7 @@ internal fun AirframeLabTab(
 
 // ======================= PHYSICS & ANALYTICAL SOLVERS =======================
 
-private fun computeAirframeAero(
+internal fun computeAirframeAero(
     spec: AirframeSpec,
     mesh: AirframeMesh3D,
     frameType: FrameType,
@@ -1229,18 +1395,75 @@ private fun computeAirframeAero(
     val cd0 = if (isWing) 0.028 else 0.039
     val cdi = (cl * cl) / (PI * eOswald * ar.coerceAtLeast(1.0))
     val cd = cd0 + cdi + stallDragAdd
-    val ld = cl / cd.coerceAtLeast(0.005)
-
+    val fuselageParasiticArea = 0.0045
     val q = 0.5 * rho * airspeedMs * airspeedMs
     val liftN = q * sArea * cl
-    val dragN = q * sArea * cd
+    val dragN = q * (sArea * cd + fuselageParasiticArea)
+    val ld = (sArea * cl) / (sArea * cd + fuselageParasiticArea).coerceAtLeast(0.001)
     val powerMechW = dragN * airspeedMs
     val powerElecW = powerMechW / 0.62
 
     val vStall = sqrt((2.0 * weightN) / (rho * sArea * clMax).coerceAtLeast(0.005))
-    val safeAppr = (vStall * 1.35).coerceIn(10.0, 24.0)
+    val safeAppr = (vStall * 1.35).coerceIn(10.0, 48.0)
     val wingLoadingGDm2 = spec.weightGrams.toDouble() / (sArea * 100.0).coerceAtLeast(0.25)
     val reynolds = (rho * airspeedMs * c) / 1.81e-5
+
+    // Propulsion model: static thrust -> dynamic prop thrust roll-off vs pitch speed
+    val staticThrustN = (spec.motorThrustGrams / 1000.0) * 9.81
+    val twRatio = spec.thrustToWeightRatio
+    val propPitchSpeedMs = (22.0 + 18.0 * twRatio).coerceIn(22.0, 68.0)
+
+    fun dynamicThrustAt(v: Double): Double {
+        if (v >= propPitchSpeedMs) return 0.0
+        return staticThrustN * (1.0 - (v / propPitchSpeedMs).pow(1.6)).coerceAtLeast(0.0)
+    }
+
+    fun levelDragAt(v: Double): Double {
+        val qv = 0.5 * rho * v * v
+        val clv = (weightN / (qv * sArea).coerceAtLeast(1e-4)).coerceAtMost(clMax * 1.15)
+        val cdv = cd0 + (clv * clv) / (PI * eOswald * ar.coerceAtLeast(1.0))
+        return qv * (sArea * cdv + fuselageParasiticArea)
+    }
+
+    var canSustain = false
+    var vMaxLevel = 0.0
+    var maxClimbRate = -10.0
+    if (propPitchSpeedMs > vStall) {
+        val steps = 160
+        for (i in 1..steps) {
+            val v = vStall + (propPitchSpeedMs - vStall) * (i.toDouble() / steps.toDouble())
+            val tAvail = dynamicThrustAt(v)
+            val dReq = levelDragAt(v)
+            val roc = ((tAvail - dReq) * v) / weightN.coerceAtLeast(0.1)
+            if (roc > maxClimbRate) maxClimbRate = roc
+            if (tAvail >= dReq) {
+                canSustain = true
+                vMaxLevel = v
+            }
+        }
+    }
+
+    var vTopThrust = 8.0
+    for (i in 1..160) {
+        val v = 5.0 + (propPitchSpeedMs - 5.0) * (i.toDouble() / 160.0)
+        if (dynamicThrustAt(v) >= levelDragAt(v)) {
+            vTopThrust = v
+        }
+    }
+
+    val recCruise = if (canSustain) {
+        (vStall * 1.40).coerceIn(vStall * 1.15, (vMaxLevel * 0.88).coerceAtLeast(vStall * 1.10)).coerceIn(10.0, 58.0)
+    } else {
+        vTopThrust.coerceIn(10.0, 58.0)
+    }
+
+    val dynThrustNow = dynamicThrustAt(airspeedMs)
+    val thrReqPct = if (dynThrustNow > 0.05) {
+        ((dragN / dynThrustNow) * 100.0).coerceIn(0.0, 250.0)
+    } else {
+        250.0
+    }
+    val peakMotorElecW = (spec.motorThrustGrams / 1000.0) * (145.0 + 35.0 * min(twRatio, 2.2))
 
     return AeroResult(
         airDensityKgM3 = rho,
@@ -1259,7 +1482,18 @@ private fun computeAirframeAero(
         isStalled = isStalled,
         powerMechW = powerMechW,
         powerElecW = powerElecW,
-        reynoldsNumber = reynolds
+        reynoldsNumber = reynolds,
+        thrustToWeight = twRatio,
+        staticThrustN = staticThrustN,
+        dynamicThrustN = dynThrustNow,
+        propPitchSpeedMs = propPitchSpeedMs,
+        maxLevelSpeedMs = vMaxLevel,
+        topThrustLimitedSpeedMs = vTopThrust,
+        recommendedCruiseMs = recCruise,
+        maxClimbRateMs = if (canSustain) maxClimbRate else 0.0,
+        throttleRequiredPct = thrReqPct,
+        canSustainLevelFlight = canSustain,
+        peakMotorElecW = peakMotorElecW
     )
 }
 

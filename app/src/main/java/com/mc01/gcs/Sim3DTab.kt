@@ -171,6 +171,8 @@ private data class SimFlightState(
     val peakLoadG: Float = 1.0f,
     val liveStructuralSf: Float = 9.9f,
     val livePowerW: Float = 0f,
+    val liveThrottlePct: Int = 50,
+    val isUnderpowered: Boolean = false,
     val isStallWarning: Boolean = false,
     val isOverGWarning: Boolean = false,
     val stallActive: Boolean = false,
@@ -230,6 +232,7 @@ internal fun Sim3DTab(
     approachConfig: ApproachConfig,
     onApproachConfigChange: (ApproachConfig) -> Unit,
     testedAirframe: TestedAirframeProfile?,
+    onUpdateMotorThrust: (Int) -> Unit,
     onClearTestedAirframe: () -> Unit,
     onLoadDemoWaypoints: () -> Unit,
     onStatus: (String) -> Unit
@@ -239,7 +242,7 @@ internal fun Sim3DTab(
     var loopRoute by remember { mutableStateOf(true) }
     var airspeedMs by remember(frameType, testedAirframe?.sourceLabel) {
         mutableFloatStateOf(
-            testedAirframe?.recommendedCruiseMs?.toFloat()?.coerceIn(10f, 34f)
+            testedAirframe?.recommendedCruiseMs?.toFloat()?.coerceIn(10f, 58f)
                 ?: frameType.baseCruiseMs.toFloat()
         )
     }
@@ -305,11 +308,15 @@ internal fun Sim3DTab(
         val next = wps.getOrNull(1) ?: start
         val initTrack = atan2(next.pos.x - start.pos.x, next.pos.z - start.pos.z)
         val dist = hypot((next.pos.x - start.pos.x).toDouble(), (next.pos.z - start.pos.z).toDouble()).toFloat()
-        val initAirspeed = if (weatherAutoAdjust) {
-            (airspeedMs + weatherAdjustments.gust_margin_ms.toFloat()).coerceIn(10f, 32f)
+        val rawInitAirspeed = if (weatherAutoAdjust) {
+            (airspeedMs + weatherAdjustments.gust_margin_ms.toFloat()).coerceIn(10f, 60f)
         } else {
-            airspeedMs
+            airspeedMs.coerceIn(6f, 60f)
         }
+        val initAirspeed = testedAirframe?.let { af ->
+            val maxLaunchSpd = af.topThrustLimitedSpeedMs.toFloat().coerceAtLeast(10f)
+            min(rawInitAirspeed, maxLaunchSpd)
+        } ?: rawInitAirspeed
         val initLeg = computeLegWindComponents(
             trackHeadingDeg = ((Math.toDegrees(initTrack.toDouble()) + 360.0) % 360.0),
             weather = weather,
@@ -928,13 +935,61 @@ internal fun Sim3DTab(
                 latestAirspeed
             }
             val testedAf = latestTested
-            val effAirspeed = if (latestAutoAdjust) {
+            val maxSpdCap = if (latestFrame.isMultirotor) 22f else 62f
+            val commandedAirspeed = if (latestAutoAdjust) {
                 (baseTargetSpd + latestWeatherAdj.gust_margin_ms.toFloat() * if (nextStage == SimDetectStage.STAGE2_FRONT) 0.5f else 1.0f).coerceIn(
                     if (latestFrame.isMultirotor) 6f else 10f,
-                    if (latestFrame.isMultirotor) 22f else 36f
+                    maxSpdCap
                 )
             } else {
-                baseTargetSpd.coerceIn(6f, 36f)
+                baseTargetSpd.coerceIn(6f, maxSpdCap)
+            }
+
+            // Dynamic Thrust-vs-Drag Propulsion Integration when a Tested Airframe is active!
+            var liveThrottlePct = if (nextMotorCut) 0 else 60
+            var isUnderpowered = false
+            val effAirspeed: Float = if (testedAf != null && !latestFrame.isMultirotor) {
+                val curV = cur.airspeedMs.coerceIn(6f, 65f)
+                val massKg = (testedAf.spec.weightGrams / 1000.0).coerceAtLeast(0.1)
+                val weightN = massKg * 9.81
+                val curBankNz = (1.0 / cos(cur.rollRad.toDouble()).coerceAtLeast(0.25)).coerceIn(1.0, 4.5)
+                val rho = ((wxState.pressureHpa * 100.0) / (287.05 * (wxState.tempC + 273.15))).coerceIn(0.85, 1.45)
+                val qNow = 0.5 * rho * curV.toDouble() * curV.toDouble()
+                val sArea = testedAf.wingAreaM2.coerceAtLeast(0.005)
+                val ar = testedAf.aspectRatio.coerceAtLeast(1.0)
+                val isWing = latestFrame == FrameType.FLYING_WING
+                val eOsw = if (isWing) 0.78 else 0.83
+                val cd0 = if (isWing) 0.028 else 0.039
+                val clMax = if (isWing) 1.15 else 1.38
+                val clNow = ((weightN * curBankNz) / (qNow * sArea).coerceAtLeast(1e-4)).coerceAtMost(clMax * 1.15)
+                val cdNow = cd0 + (clNow * clNow) / (PI * eOsw * ar) + if (cur.stallActive) 0.14 else 0.0
+                val dragN = qNow * (sArea * cdNow + 0.0045)
+                val gravCompN = weightN * sin(cur.pitchRad.toDouble())
+
+                // Dynamic prop thrust available at current airspeed (rolls off smoothly toward propPitchSpeedMs)
+                val vPitch = testedAf.propPitchSpeedMs.coerceAtLeast(18.0)
+                val maxAvailThrustN = if (nextMotorCut || curV.toDouble() >= vPitch) {
+                    0.0
+                } else {
+                    testedAf.staticThrustN * (1.0 - (curV.toDouble() / vPitch).pow(1.6)).coerceAtLeast(0.0)
+                }
+
+                // Autothrottle tries to hold commandedAirspeed; saturates at 100% if motor lacks thrust!
+                val desiredAccel = ((commandedAirspeed - curV).toDouble() * 1.45).coerceIn(-6.5, 14.0)
+                val reqThrustN = (dragN + gravCompN + massKg * desiredAccel).coerceAtLeast(0.0)
+                val actualThrustN = if (nextMotorCut) 0.0 else reqThrustN.coerceIn(0.0, maxAvailThrustN)
+
+                liveThrottlePct = when {
+                    nextMotorCut -> 0
+                    maxAvailThrustN <= 0.05 -> 100
+                    else -> ((actualThrustN / maxAvailThrustN) * 100.0).roundToInt().coerceIn(0, 100)
+                }
+                isUnderpowered = !nextMotorCut && !testedAf.canSustainLevelFlight || (!nextMotorCut && reqThrustN > maxAvailThrustN * 1.05 && curV < commandedAirspeed - 0.8f)
+
+                val netAccel = ((actualThrustN - dragN - gravCompN) / massKg).coerceIn(-12.0, 18.0)
+                (curV + netAccel.toFloat() * dt).coerceIn(6.0f, 64.0f)
+            } else {
+                commandedAirspeed
             }
 
             val legWind = computeLegWindComponents(desiredTrackDeg, wxState, effAirspeed.toDouble())
@@ -964,7 +1019,14 @@ internal fun Sim3DTab(
             val turbPitch = (sin((simT * 4.1f + 1.3f).toDouble()) * 0.65 + cos((simT * 7.7f).toDouble()) * 0.35).toFloat() * 0.08f * turbIntensity * dampingFactor * wlGustFactor
 
             // Evaluate aerodynamic stall condition BEFORE control surface mixing so stalling breaks control authority!
-            val baseStallSpeedMs = testedAf?.stallSpeedMs ?: if (latestFrame.isMultirotor) 0.0 else 9.0
+            val rawBaseStallMs = testedAf?.stallSpeedMs ?: if (latestFrame.isMultirotor) 0.0 else 9.0
+            // High T/W powered propwash/thrust-vectoring offers modest stall margin under throttle, disappearing immediately at MOTOR CUT!
+            val poweredStallRelief = if (testedAf != null && !nextMotorCut && liveThrottlePct >= 70 && testedAf.thrustToWeight > 0.9) {
+                (1.0 - ((testedAf.thrustToWeight - 0.9) * 0.10 * (liveThrottlePct / 100.0)).coerceIn(0.0, 0.14))
+            } else {
+                1.0
+            }
+            val baseStallSpeedMs = rawBaseStallMs * poweredStallRelief
             val prevBankNz = if (latestFrame.isMultirotor) 1.0 else (1.0 / cos(cur.rollRad.toDouble()).coerceAtLeast(0.25)).coerceIn(1.0, 4.5)
             val stallSpeedEntry = baseStallSpeedMs * sqrt(prevBankNz)
             val nextStallActive = if (!latestFrame.isMultirotor && baseStallSpeedMs > 0.0) {
@@ -1098,10 +1160,12 @@ internal fun Sim3DTab(
             val livePowerW = if (nextMotorCut) {
                 0f
             } else if (testedAf != null) {
+                val peakW = (testedAf.motorThrustGrams / 1000.0) * (145.0 + 35.0 * min(testedAf.thrustToWeight, 2.2))
                 val weightN = (testedAf.spec.weightGrams / 1000.0) * 9.81
                 val dragBaseN = (weightN * liveLoadG.toDouble()) / testedAf.ldRatio.coerceAtLeast(2.5)
                 val climbW = weightN * vy.toDouble().coerceAtLeast(0.0)
-                (((dragBaseN * effAirspeed.toDouble()) + climbW) / 0.62).toFloat().coerceAtLeast(8f)
+                val aeroW = (((dragBaseN * effAirspeed.toDouble()) + climbW) / 0.62)
+                max(aeroW, peakW * (liveThrottlePct / 100.0).pow(1.4)).toFloat().coerceAtLeast(8f)
             } else {
                 0f
             }
@@ -1323,6 +1387,8 @@ internal fun Sim3DTab(
                 peakLoadG = peakLoadG,
                 liveStructuralSf = liveSf,
                 livePowerW = livePowerW,
+                liveThrottlePct = liveThrottlePct,
+                isUnderpowered = isUnderpowered,
                 isStallWarning = isStallWarn,
                 isOverGWarning = isOverGWarn,
                 stallActive = nextStallActive,
@@ -1603,9 +1669,10 @@ internal fun Sim3DTab(
                                         flight.isOverGWarning -> "OVER-G! "
                                         else -> ""
                                     }
+                                    val thrTag = if (flight.motorCutActive) "CUT" else "${flight.liveThrottlePct}%"
                                     Text(
-                                        text = "${alertTag}LOAD ${fmt(flight.liveLoadG.toDouble(), 1)}G (SF ${fmt(flight.liveStructuralSf.toDouble(), 1)}) | " +
-                                            "VSTALL ${fmt(testedAirframe.stallSpeedMs, 1)} | ${flight.livePowerW.roundToInt()}W",
+                                        text = "${alertTag}THR $thrTag (T/W ${fmt(testedAirframe.thrustToWeight, 2)}) | " +
+                                            "LOAD ${fmt(flight.liveLoadG.toDouble(), 1)}G | VSTALL ${fmt(testedAirframe.stallSpeedMs, 1)} | ${flight.livePowerW.roundToInt()}W",
                                         color = envColor,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold
@@ -2181,9 +2248,9 @@ internal fun Sim3DTab(
                                         modifier = Modifier.weight(1f).height(26.dp)
                                     )
                                     Slider(
-                                        value = approachConfig.approachSpeedMs.toFloat(),
+                                        value = approachConfig.approachSpeedMs.toFloat().coerceIn(10f, 48f),
                                         onValueChange = { onApproachConfigChange(approachConfig.copy(approachSpeedMs = it.roundToInt().toDouble())) },
-                                        valueRange = 10f..24f,
+                                        valueRange = 10f..48f,
                                         modifier = Modifier.weight(1f).height(26.dp)
                                     )
                                 }
@@ -2268,9 +2335,39 @@ internal fun Sim3DTab(
                                             maxLines = 1
                                         )
                                         Text(
-                                            text = "Vstall ${fmt(testedAirframe.stallSpeedMs, 1)} m/s • L/D ${fmt(testedAirframe.ldRatio, 1)} • Peak ${fmt(flight.peakLoadG.toDouble(), 1)}G / Max ${fmt(testedAirframe.maxSafeG, 1)}G",
+                                            text = "Vstall ${fmt(testedAirframe.stallSpeedMs, 1)} • Vmax ${fmt(if (testedAirframe.canSustainLevelFlight) testedAirframe.maxLevelSpeedMs else testedAirframe.topThrustLimitedSpeedMs, 1)} m/s • Peak ${fmt(flight.peakLoadG.toDouble(), 1)}G / ${fmt(testedAirframe.maxSafeG, 1)}G",
                                             fontSize = 10.sp,
                                             color = Color(0xFF80DEEA)
+                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Text(
+                                                text = "Thrust ${testedAirframe.motorThrustGrams}g (T/W ${fmt(testedAirframe.thrustToWeight, 2)})",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (testedAirframe.canSustainLevelFlight) Color(0xFFFFD54F) else Color(0xFFFF5252),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            listOf(0.8, 1.4, 2.0).forEach { pTw ->
+                                                FilterChip(
+                                                    selected = abs(testedAirframe.thrustToWeight - pTw) < 0.08,
+                                                    onClick = {
+                                                        val nt = (testedAirframe.spec.weightGrams * pTw).roundToInt().coerceIn(100, 40000)
+                                                        onUpdateMotorThrust(nt)
+                                                    },
+                                                    label = { Text("${fmt(pTw, 1)}x", fontSize = 9.sp) },
+                                                    modifier = Modifier.height(22.dp)
+                                                )
+                                            }
+                                        }
+                                        Slider(
+                                            value = testedAirframe.thrustToWeight.toFloat().coerceIn(0.25f, 2.50f),
+                                            onValueChange = { sTw ->
+                                                val snapped = (sTw * 20f).roundToInt() / 20.0
+                                                val nt = (testedAirframe.spec.weightGrams * snapped).roundToInt().coerceIn(100, 40000)
+                                                onUpdateMotorThrust(nt)
+                                            },
+                                            valueRange = 0.25f..2.50f,
+                                            modifier = Modifier.height(24.dp)
                                         )
                                     }
                                 }
@@ -2357,9 +2454,9 @@ internal fun Sim3DTab(
                             Text("Base Speed: ${airspeedMs.roundToInt()} m/s  •  Sim: ${fmt(simSpeed.toDouble(), 1)}x", style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Slider(
-                                    value = airspeedMs,
+                                    value = airspeedMs.coerceIn(if (frameType.isMultirotor) 5f else 10f, if (frameType.isMultirotor) 22f else 60f),
                                     onValueChange = { airspeedMs = it },
-                                    valueRange = if (frameType.isMultirotor) 5f..22f else 10f..34f,
+                                    valueRange = if (frameType.isMultirotor) 5f..22f else 10f..60f,
                                     modifier = Modifier.weight(1f).height(28.dp)
                                 )
                                 listOf(0.5f, 1f, 2f).forEach { spd ->

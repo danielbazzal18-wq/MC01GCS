@@ -274,6 +274,7 @@ enum class WingSparType(
 
 data class AirframeSpec(
     val weightGrams: Int = 1350,
+    val motorThrustGrams: Int = 1150,
     val wingspanMm: Int = 1200,
     val lengthMm: Int = 780,
     val meanChordMm: Int = 240,
@@ -282,4 +283,7 @@ data class AirframeSpec(
     val cgMacPct: Double = 26.0,
     val material: AirframeMaterial = AirframeMaterial.LW_PLA,
     val spar: WingSparType = WingSparType.CARBON_8MM
-)
+) {
+    val thrustToWeightRatio: Double
+        get() = motorThrustGrams.toDouble() / weightGrams.coerceAtLeast(1).toDouble()
+}

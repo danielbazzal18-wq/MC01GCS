@@ -108,6 +108,7 @@ private const val KEY_MIN_GO_AROUND_ALT_M = "min_go_around_alt_m"
 private const val KEY_S2_LOITER_RADIUS_M = "s2_loiter_radius_m"
 private const val KEY_S2_SEARCH_TIMEOUT_S = "s2_search_timeout_s"
 private const val KEY_AF_WEIGHT_G = "af_weight_g"
+private const val KEY_AF_THRUST_G = "af_thrust_g"
 private const val KEY_AF_SPAN_MM = "af_span_mm"
 private const val KEY_AF_LEN_MM = "af_len_mm"
 private const val KEY_AF_CHORD_MM = "af_chord_mm"
@@ -193,7 +194,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.12 ($packageName)"
+            userAgentValue = "GS/0.9.13 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -284,7 +285,7 @@ private fun GroundStationApp(
                 captureAltM = prefs.getFloat(KEY_CAPTURE_ALT_M, 2.0f).toDouble().coerceIn(1.0, 20.0),
                 netAngleDeg = if (prefs.getInt(KEY_NET_ANGLE_DEG, 45) == 90) 90 else 45,
                 glideSlopeDeg = prefs.getFloat(KEY_GLIDE_SLOPE_DEG, 10.0f).toDouble().coerceIn(5.0, 22.0),
-                approachSpeedMs = prefs.getFloat(KEY_APPROACH_SPEED_MS, 15.0f).toDouble().coerceIn(10.0, 26.0),
+                approachSpeedMs = prefs.getFloat(KEY_APPROACH_SPEED_MS, 15.0f).toDouble().coerceIn(10.0, 48.0),
                 motorCutDistM = prefs.getInt(KEY_MOTOR_CUT_DIST_M, 12).coerceIn(0, 45),
                 minGoAroundAltM = prefs.getInt(KEY_MIN_GO_AROUND_ALT_M, 18).coerceIn(5, 60),
                 loiterRadiusM = prefs.getInt(KEY_S2_LOITER_RADIUS_M, 65).coerceIn(35, 150),
@@ -296,6 +297,7 @@ private fun GroundStationApp(
         mutableStateOf(
             AirframeSpec(
                 weightGrams = prefs.getInt(KEY_AF_WEIGHT_G, 1350).coerceIn(50, 25000),
+                motorThrustGrams = prefs.getInt(KEY_AF_THRUST_G, 1150).coerceIn(100, 40000),
                 wingspanMm = prefs.getInt(KEY_AF_SPAN_MM, 1200).coerceIn(150, 5000),
                 lengthMm = prefs.getInt(KEY_AF_LEN_MM, 780).coerceIn(150, 4000),
                 meanChordMm = prefs.getInt(KEY_AF_CHORD_MM, 240).coerceIn(30, 800),
@@ -370,6 +372,7 @@ private fun GroundStationApp(
         airframeSpec = next
         prefs.edit()
             .putInt(KEY_AF_WEIGHT_G, next.weightGrams)
+            .putInt(KEY_AF_THRUST_G, next.motorThrustGrams)
             .putInt(KEY_AF_SPAN_MM, next.wingspanMm)
             .putInt(KEY_AF_LEN_MM, next.lengthMm)
             .putInt(KEY_AF_CHORD_MM, next.meanChordMm)
@@ -718,6 +721,13 @@ private fun GroundStationApp(
                         approachConfig = approachConfig,
                         onApproachConfigChange = ::updateApproachConfig,
                         testedAirframe = testedAirframe,
+                        onUpdateMotorThrust = { newThrustG ->
+                            val clamped = newThrustG.coerceIn(100, 40000)
+                            updateAirframeSpec(airframeSpec.copy(motorThrustGrams = clamped))
+                            testedAirframe?.let { curProf ->
+                                testedAirframe = recomputeTestedProfilePropulsion(curProf, clamped, frameType, flightWeather)
+                            }
+                        },
                         onClearTestedAirframe = {
                             testedAirframe = null
                             postStatus("Reverted 3D Sim to generic ${frameType.displayName} model")
@@ -750,12 +760,14 @@ private fun GroundStationApp(
                         onDeployToSim3D = { profile ->
                             testedAirframe = profile
                             val curAppr = approachConfig.approachSpeedMs
-                            val minSafeAppr = profile.safeApproachMs.coerceIn(10.0, 24.0)
-                            if (curAppr < minSafeAppr) {
+                            val minSafeAppr = profile.safeApproachMs.coerceIn(10.0, 48.0)
+                            if (curAppr < minSafeAppr && profile.canSustainLevelFlight) {
                                 updateApproachConfig(approachConfig.copy(approachSpeedMs = minSafeAppr))
-                                postStatus("Deployed ${profile.sourceLabel} to 3D Sim (Net speed raised to ${fmt(minSafeAppr, 1)} m/s above stall)")
+                                postStatus("Deployed ${profile.sourceLabel} (T/W ${fmt(profile.thrustToWeight, 2)}, Vmax ${fmt(profile.maxLevelSpeedMs, 1)} m/s, Net speed ${fmt(minSafeAppr, 1)} m/s)")
+                            } else if (!profile.canSustainLevelFlight) {
+                                postStatus("Deployed ${profile.sourceLabel} — WARNING: Underpowered (Max ${fmt(profile.topThrustLimitedSpeedMs, 1)} < Vstall ${fmt(profile.stallSpeedMs, 1)} m/s)")
                             } else {
-                                postStatus("Deployed ${profile.sourceLabel} to 3D Sim (Vstall ${fmt(profile.stallSpeedMs, 1)} m/s, Max ${fmt(profile.maxSafeG, 1)}G)")
+                                postStatus("Deployed ${profile.sourceLabel} (T/W ${fmt(profile.thrustToWeight, 2)}, Vstall ${fmt(profile.stallSpeedMs, 1)}, Vmax ${fmt(profile.maxLevelSpeedMs, 1)} m/s)")
                             }
                             selectedTab = GcsTab.SIM3D
                         },
@@ -2873,9 +2885,9 @@ private fun VisionStage2Tab(
                         modifier = Modifier.weight(1f).height(28.dp)
                     )
                     Slider(
-                        value = approachConfig.approachSpeedMs.toFloat(),
+                        value = approachConfig.approachSpeedMs.toFloat().coerceIn(10f, 48f),
                         onValueChange = { onApproachConfigChange(approachConfig.copy(approachSpeedMs = it.roundToInt().toDouble())) },
-                        valueRange = 10f..24f,
+                        valueRange = 10f..48f,
                         modifier = Modifier.weight(1f).height(28.dp)
                     )
                 }
@@ -3278,7 +3290,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.12")
+                            .header("User-Agent", "GS/0.9.13")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3407,7 +3419,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.12")
+                            .header("User-Agent", "GS/0.9.13")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
