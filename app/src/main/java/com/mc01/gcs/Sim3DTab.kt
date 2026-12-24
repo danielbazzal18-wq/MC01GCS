@@ -68,6 +68,7 @@ private enum class SimS2CamMode(val label: String) {
 }
 
 private enum class SimDetectStage(val label: String) {
+    STAGE1_NAV("STAGE1_NAV"),
     DUAL_SCAN("DUAL_SCAN"),
     DOWN_REAPPROACH("DOWN_REAPPROACH"),
     STAGE2_FRONT("STAGE2_FRONT"),
@@ -144,8 +145,10 @@ private data class SimFlightState(
     val targetWpIdx: Int = 1,
     val distToTargetM: Float = 0f,
     val stage2Active: Boolean = false,
-    val detectStage: SimDetectStage = SimDetectStage.DUAL_SCAN,
-    val downS2Paused: Boolean = false,
+    val s2HandoffReached: Boolean = false,
+    val distToS2HandoffM: Float = -1f,
+    val detectStage: SimDetectStage = SimDetectStage.STAGE1_NAV,
+    val downS2Paused: Boolean = true,
     val frontSeesTarget: Boolean = false,
     val downSeesTarget: Boolean = false,
     val frontConsecHits: Int = 0,
@@ -295,8 +298,12 @@ internal fun Sim3DTab(
             targetWpIdx = if (wps.size > 1) 1 else 0,
             distToTargetM = dist,
             stage2Active = false,
-            detectStage = SimDetectStage.DUAL_SCAN,
-            downS2Paused = (simS2CamMode == SimS2CamMode.FRONT),
+            s2HandoffReached = false,
+            distToS2HandoffM = wps.firstOrNull { it.action == "STAGE2_HANDOFF" }?.let { s2 ->
+                hypot((s2.pos.x - start.pos.x).toDouble(), (s2.pos.z - start.pos.z).toDouble()).toFloat()
+            } ?: -1f,
+            detectStage = SimDetectStage.STAGE1_NAV,
+            downS2Paused = true,
             ch2Pwm = 1500,
             ch3Pwm = 1500,
             ch4Pwm = 1500,
@@ -323,9 +330,10 @@ internal fun Sim3DTab(
             label = presetLabel,
             hideUntilSimTime = 0f
         )
+        val s2Ready = f.s2HandoffReached
         flight = flight.copy(
-            detectStage = SimDetectStage.DUAL_SCAN,
-            downS2Paused = (simS2CamMode == SimS2CamMode.FRONT),
+            detectStage = if (s2Ready) SimDetectStage.DUAL_SCAN else SimDetectStage.STAGE1_NAV,
+            downS2Paused = if (s2Ready) (simS2CamMode == SimS2CamMode.FRONT) else true,
             frontConsecHits = 0,
             downConsecHits = 0,
             reapproachBasePos = null,
@@ -337,7 +345,68 @@ internal fun Sim3DTab(
         if (!isPlaying && simWaypoints.size >= 2) {
             isPlaying = true
         }
-        onStatus("Spawned virtual target ($presetLabel) — watch dual-cam detection & steering")
+        onStatus(
+            if (s2Ready) "Spawned target ($presetLabel) — dual-cam S2 active"
+            else "Spawned target ($presetLabel) — S2 scan stays OFF until after S2 Handoff"
+        )
+    }
+
+    fun jumpToS2Handoff() {
+        val wps = simWaypoints
+        if (wps.size < 2) return
+        val s2Idx = wps.indexOfFirst { it.action == "STAGE2_HANDOFF" }.takeIf { it >= 0 } ?: (wps.lastIndex - 1).coerceAtLeast(0)
+        val s2Wp = wps[s2Idx]
+        val nextIdx = if (s2Idx + 1 < wps.size) s2Idx + 1 else 0
+        val nextWp = wps[nextIdx]
+        val legTrack = atan2(nextWp.pos.x - s2Wp.pos.x, nextWp.pos.z - s2Wp.pos.z)
+        val spawnPos = Vec3(s2Wp.pos.x, s2Wp.groundY + approachConfig.handoffAltM.toFloat(), s2Wp.pos.z)
+        val distNext = hypot((nextWp.pos.x - spawnPos.x).toDouble(), (nextWp.pos.z - spawnPos.z).toDouble()).toFloat()
+        flight = flight.copy(
+            pos = spawnPos,
+            headingRad = legTrack,
+            trackRad = legTrack,
+            pitchRad = 0f,
+            rollRad = 0f,
+            targetWpIdx = nextIdx,
+            distToTargetM = distNext,
+            stage2Active = true,
+            s2HandoffReached = true,
+            distToS2HandoffM = 0f,
+            detectStage = SimDetectStage.DUAL_SCAN,
+            downS2Paused = (simS2CamMode == SimS2CamMode.FRONT),
+            frontConsecHits = 0,
+            downConsecHits = 0,
+            reapproachBasePos = null,
+            reapproachOutboundPos = null,
+            reapproachPhase = "IDLE",
+            motorCutActive = false,
+            captureAglM = 0f,
+            trail = listOf(spawnPos)
+        )
+        if (!isPlaying) isPlaying = true
+        onStatus("Jumped past S2 Handoff (WP${s2Wp.seq} @ ${approachConfig.handoffAltM}m) — Both cameras scanning!")
+    }
+
+    fun spawnNetPastS2Handoff() {
+        val wps = simWaypoints
+        if (wps.size < 2) return
+        val s2Idx = wps.indexOfFirst { it.action == "STAGE2_HANDOFF" }.takeIf { it >= 0 } ?: (wps.lastIndex - 1).coerceAtLeast(0)
+        val s2Wp = wps[s2Idx]
+        val nextIdx = if (s2Idx + 1 < wps.size) s2Idx + 1 else 0
+        val nextWp = wps[nextIdx]
+        val legHdg = atan2(nextWp.pos.x - s2Wp.pos.x, nextWp.pos.z - s2Wp.pos.z)
+        val tx = s2Wp.pos.x + sin(legHdg) * 165f
+        val tz = s2Wp.pos.z + cos(legHdg) * 165f
+        val ty = terrainGrid?.let { sampleGridHeight(it, tx, tz) } ?: s2Wp.groundY
+        virtualTarget = VirtualTargetState(
+            enabled = true,
+            pos = Vec3(tx, ty, tz),
+            approachHeadingRad = legHdg,
+            label = "Net Past WP${s2Wp.seq}",
+            hideUntilSimTime = 0f
+        )
+        if (!isPlaying) isPlaying = true
+        onStatus("Net placed 165m past S2 Handoff (WP${s2Wp.seq}) — S2 scan turns ON after WP${s2Wp.seq}")
     }
 
     LaunchedEffect(waypoints, offlineMapFile, offlineDemFile, mapRevision) {
@@ -435,6 +504,21 @@ internal fun Sim3DTab(
                 return uFwd * sin(netTiltRad) - uUp * cos(netTiltRad)
             }
 
+            // Check if the aircraft has reached/passed a STAGE2_HANDOFF waypoint
+            val s2Wps = wps.filter { it.action == "STAGE2_HANDOFF" }
+            val distToS2Handoff = s2Wps.minOfOrNull { s2 ->
+                hypot((s2.pos.x - cur.pos.x).toDouble(), (s2.pos.z - cur.pos.z).toDouble()).toFloat()
+            } ?: -1f
+            val handoffCaptureM = if (latestFrame.isMultirotor) 18f else 30f
+            var nextS2HandoffReached = cur.s2HandoffReached
+            if (!nextS2HandoffReached && s2Wps.isNotEmpty() && distToS2Handoff in 0f..handoffCaptureM) {
+                nextS2HandoffReached = true
+                val hitSeq = s2Wps.minByOrNull { s2 ->
+                    hypot((s2.pos.x - cur.pos.x).toDouble(), (s2.pos.z - cur.pos.z).toDouble())
+                }?.seq ?: 0
+                onStatus("S2 Handoff reached (WP$hitSeq) — Dual-cam S2 scan ACTIVE!")
+            }
+
             var frontSees = false
             var downSees = false
             var distToVTgt = 0f
@@ -453,27 +537,28 @@ internal fun Sim3DTab(
                 val rightComp = tx * cosH - tz * sinH
                 prevRightToTgt = rightComp
 
-                // For a fixed recovery net, ensure front capture approaches the open face (not behind the net)
                 onOpenNetSide = (tx * appFwdX + tz * appFwdZ) > 0f
                 hdgAlignedWithNet = (sinH * appFwdX + cosH * appFwdZ) > 0.45f
 
-                val frontRangeMin = (aglM * 0.45f).coerceIn(1.0f, 35f)
-                val bearingRad = atan2(rightComp, fwdComp)
-                if (latestS2Mode != SimS2CamMode.DOWN &&
-                    fwdComp > frontRangeMin &&
-                    distToVTgt <= frontRangeMax &&
-                    abs(bearingRad) <= Math.toRadians(32.0).toFloat()
-                ) {
-                    frontSees = true
-                }
+                // BOTH cameras stay strictly OFF Stage 2 detection until AFTER S2 handoff is reached!
+                if (nextS2HandoffReached) {
+                    val frontRangeMin = (aglM * 0.45f).coerceIn(1.0f, 35f)
+                    val bearingRad = atan2(rightComp, fwdComp)
+                    if (latestS2Mode != SimS2CamMode.DOWN &&
+                        fwdComp > frontRangeMin &&
+                        distToVTgt <= frontRangeMax &&
+                        abs(bearingRad) <= Math.toRadians(32.0).toFloat()
+                    ) {
+                        frontSees = true
+                    }
 
-                // Downward OV9281 sees the 45 deg net face + flat ground X apron beneath the aircraft
-                val downAgl = aglM.coerceAtLeast(12f)
-                val downHalfW = downAgl * tan(Math.toRadians(37.5)).toFloat()
-                val downHalfL = downAgl * tan(Math.toRadians(29.0)).toFloat()
-                val downActive = !cur.downS2Paused && latestS2Mode != SimS2CamMode.FRONT
-                if (downActive && abs(rightComp) <= downHalfW && abs(fwdComp) <= downHalfL) {
-                    downSees = true
+                    val downAgl = aglM.coerceAtLeast(12f)
+                    val downHalfW = downAgl * tan(Math.toRadians(37.5)).toFloat()
+                    val downHalfL = downAgl * tan(Math.toRadians(29.0)).toFloat()
+                    val downActive = !cur.downS2Paused && latestS2Mode != SimS2CamMode.FRONT
+                    if (downActive && abs(rightComp) <= downHalfW && abs(fwdComp) <= downHalfL) {
+                        downSees = true
+                    }
                 }
             }
 
@@ -519,7 +604,23 @@ internal fun Sim3DTab(
                     (onOpenNetSide && hdgAlignedWithNet)
                 )
 
-            if (!vTgt.enabled) {
+            if (!nextS2HandoffReached) {
+                // Stage 1 Cruise: both cameras keep S2 scanning OFF until after S2 Handoff!
+                nextStage = SimDetectStage.STAGE1_NAV
+                nextDownPaused = true
+                nextFrontHits = 0
+                nextDownHits = 0
+                nextReappBase = null
+                nextReappOut = null
+                nextReappPhase = "IDLE"
+                nextMotorCut = false
+            } else if (cur.detectStage == SimDetectStage.STAGE1_NAV) {
+                // Just crossed S2 Handoff -> wake DUAL_SCAN on both cameras!
+                nextStage = SimDetectStage.DUAL_SCAN
+                nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                nextFrontHits = 0
+                nextDownHits = 0
+            } else if (!vTgt.enabled) {
                 nextStage = SimDetectStage.DUAL_SCAN
                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                 nextFrontHits = 0
@@ -639,7 +740,7 @@ internal fun Sim3DTab(
                         }
                     }
 
-                    SimDetectStage.GO_AROUND, SimDetectStage.NET_CAPTURED -> Unit
+                    SimDetectStage.STAGE1_NAV, SimDetectStage.GO_AROUND, SimDetectStage.NET_CAPTURED -> Unit
                 }
             }
 
@@ -684,7 +785,7 @@ internal fun Sim3DTab(
                     cur.pos + Vec3(sin(cur.headingRad) * 120f, 0f, cos(cur.headingRad) * 120f)
                 }
 
-                SimDetectStage.DUAL_SCAN, SimDetectStage.NET_CAPTURED -> wpTarget.pos
+                SimDetectStage.STAGE1_NAV, SimDetectStage.DUAL_SCAN, SimDetectStage.NET_CAPTURED -> wpTarget.pos
             }
 
             val dx = steerTargetPos.x - cur.pos.x
@@ -808,7 +909,13 @@ internal fun Sim3DTab(
             var nextTargetIdx = targetIdx
             val newDistWp = hypot((wpTarget.pos.x - nextX).toDouble(), (wpTarget.pos.z - nextZ).toDouble()).toFloat()
             val captureRadius = if (latestFrame.isMultirotor) 14f else 24f
-            if (nextStage == SimDetectStage.DUAL_SCAN && newDistWp < captureRadius) {
+            if ((nextStage == SimDetectStage.STAGE1_NAV || nextStage == SimDetectStage.DUAL_SCAN) && newDistWp < captureRadius) {
+                if (wpTarget.action == "STAGE2_HANDOFF" && !nextS2HandoffReached) {
+                    nextS2HandoffReached = true
+                    nextStage = SimDetectStage.DUAL_SCAN
+                    nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                    onStatus("S2 Handoff reached (WP${wpTarget.seq}) — Dual-cam S2 scan ACTIVE!")
+                }
                 if (targetIdx + 1 < wps.size) {
                     nextTargetIdx = targetIdx + 1
                 } else if (latestLoop) {
@@ -860,10 +967,7 @@ internal fun Sim3DTab(
                 }
             }
 
-            val s2Active = (nextStage != SimDetectStage.DUAL_SCAN) || wps.any { wp ->
-                wp.action == "STAGE2_HANDOFF" &&
-                    hypot((wp.pos.x - nextX).toDouble(), (wp.pos.z - nextZ).toDouble()) <= 150.0
-            }
+            val s2Active = nextS2HandoffReached
 
             // Servo PWM mixing (reflects visual tracking turns + turbulence damping live!)
             val pNorm = (newPitch / 0.35f).coerceIn(-1f, 1f) * if (latestInvertPitch) -1f else 1f
@@ -929,6 +1033,8 @@ internal fun Sim3DTab(
                 targetWpIdx = nextTargetIdx,
                 distToTargetM = newDistWp,
                 stage2Active = s2Active,
+                s2HandoffReached = nextS2HandoffReached,
+                distToS2HandoffM = distToS2Handoff,
                 detectStage = nextStage,
                 downS2Paused = nextDownPaused,
                 frontSeesTarget = frontSees,
@@ -1199,20 +1305,30 @@ internal fun Sim3DTab(
                         }
                     }
 
-                    // Bottom-Right Live Dual-Cam Detection State Badge (when Virtual Target is active)
-                    if (virtualTarget.enabled) {
+                    // Bottom-Right Live S1/S2 Gate & Dual-Cam Detection Badge
+                    val hasS2Wp = simWaypoints.any { it.action == "STAGE2_HANDOFF" }
+                    if (virtualTarget.enabled || hasS2Wp) {
                         val badgeColor = when (flight.detectStage) {
+                            SimDetectStage.STAGE1_NAV -> Color(0xD4102840)
                             SimDetectStage.NET_CAPTURED -> Color(0xEB2E7D32)
                             SimDetectStage.GO_AROUND -> Color(0xEBAD1457)
                             SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) Color(0xEBC62828) else Color(0xE6BF360C)
                             SimDetectStage.DOWN_REAPPROACH -> Color(0xE67B1FA2)
                             SimDetectStage.STAGE2_COAST -> Color(0xE6E65100)
-                            SimDetectStage.DUAL_SCAN -> Color(0xD40A2438)
+                            SimDetectStage.DUAL_SCAN -> Color(0xD40A3338)
                         }
-                        val phaseSuffix = when (flight.detectStage) {
-                            SimDetectStage.DOWN_REAPPROACH -> " [${flight.reapproachPhase}]"
-                            SimDetectStage.NET_CAPTURED -> " @ ${fmt(flight.captureAglM.toDouble(), 1)}m"
-                            else -> if (flight.motorCutActive) " [MOTOR CUT]" else ""
+                        val titleLine = when (flight.detectStage) {
+                            SimDetectStage.STAGE1_NAV -> {
+                                val distTxt = if (flight.distToS2HandoffM >= 0f) "${flight.distToS2HandoffM.roundToInt()}m to S2" else "No S2 WP"
+                                "STAGE1_NAV • $distTxt"
+                            }
+                            SimDetectStage.DOWN_REAPPROACH -> "DOWN_REAPPROACH [${flight.reapproachPhase}] • ${flight.distToVirtualTargetM.roundToInt()}m"
+                            SimDetectStage.NET_CAPTURED -> "NET_CAPTURED @ ${fmt(flight.captureAglM.toDouble(), 1)}m"
+                            else -> {
+                                val cutTxt = if (flight.motorCutActive) " [MOTOR CUT]" else ""
+                                val tgtTxt = if (virtualTarget.enabled) " • ${flight.distToVirtualTargetM.roundToInt()}m" else " • Scanning"
+                                "${flight.detectStage.label}$cutTxt$tgtTxt"
+                            }
                         }
                         Surface(
                             color = badgeColor,
@@ -1225,12 +1341,14 @@ internal fun Sim3DTab(
                                 horizontalAlignment = Alignment.End
                             ) {
                                 Text(
-                                    text = "${flight.detectStage.label}$phaseSuffix • ${flight.distToVirtualTargetM.roundToInt()}m",
+                                    text = titleLine,
                                     color = Color.White,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 val subLine = when {
+                                    flight.detectStage == SimDetectStage.STAGE1_NAV ->
+                                        "Front & Down S2: STANDBY (Starts after S2 Handoff)"
                                     flight.detectStage == SimDetectStage.NET_CAPTURED ->
                                         "Net Recovery Complete • Motor Cut 0% THR"
                                     flight.motorCutActive ->
@@ -1478,6 +1596,7 @@ internal fun Sim3DTab(
                                         Text("DUAL-CAM S2 STATE MACHINE", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF81D4FA))
                                         Spacer(Modifier.weight(1f))
                                         val stColor = when (flight.detectStage) {
+                                            SimDetectStage.STAGE1_NAV -> Color(0xFF90CAF9)
                                             SimDetectStage.NET_CAPTURED -> Color(0xFF66BB6A)
                                             SimDetectStage.GO_AROUND -> Color(0xFFFF80AB)
                                             SimDetectStage.STAGE2_FRONT -> Color(0xFFFF7043)
@@ -1487,17 +1606,33 @@ internal fun Sim3DTab(
                                         }
                                         Text(flight.detectStage.label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = stColor)
                                     }
+                                    val downS2StatusTxt = when {
+                                        !flight.s2HandoffReached -> "STANDBY (S1 ORB only — unlocks after S2 Handoff)"
+                                        flight.downS2Paused -> "PAUSED (100% Front)"
+                                        else -> "ACTIVE (Interleaved)"
+                                    }
                                     Text(
-                                        "Downward OV9281 S2: ${if (flight.downS2Paused) "PAUSED (100% Front)" else "ACTIVE (Interleaved)"}",
+                                        "Downward OV9281 S2: $downS2StatusTxt",
                                         fontSize = 10.sp,
-                                        color = if (flight.downS2Paused) Color(0xFFFFB74D) else Color(0xFF81C784)
+                                        color = if (!flight.s2HandoffReached) Color(0xFF90CAF9) else if (flight.downS2Paused) Color(0xFFFFB74D) else Color(0xFF81C784)
                                     )
+                                    val frontCamStatus = when {
+                                        !flight.s2HandoffReached -> "STANDBY (After S2)"
+                                        flight.frontSeesTarget -> "TARGET IN CONE"
+                                        else -> "Scanning"
+                                    }
+                                    val downCamStatus = when {
+                                        !flight.s2HandoffReached -> "S1 ORB Only"
+                                        flight.downSeesTarget -> "SPOTTED UNDER WING"
+                                        flight.downS2Paused -> "Idle/Open"
+                                        else -> "Scanning"
+                                    }
                                     Text(
-                                        "Front Cam: ${if (flight.frontSeesTarget) "TARGET IN CONE" else "Scanning"}  •  " +
-                                            "Down Cam: ${if (flight.downSeesTarget) "SPOTTED UNDER WING" else if (flight.downS2Paused) "Idle/Open" else "Scanning"}",
+                                        "Front Cam: $frontCamStatus  •  Down Cam: $downCamStatus",
                                         fontSize = 10.sp
                                     )
                                     val steerText = when (flight.detectStage) {
+                                        SimDetectStage.STAGE1_NAV -> "STAGE 1 NAV (WP${simWaypoints.getOrNull(flight.targetWpIdx)?.seq ?: 0}) • S2 Armed after Handoff"
                                         SimDetectStage.NET_CAPTURED -> "Captured in Net @ ${fmt(flight.captureAglM.toDouble(), 1)}m AGL (Motor Cut)"
                                         SimDetectStage.GO_AROUND -> "GO-AROUND: Climbing back to ${approachConfig.handoffAltM}m search alt"
                                         SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) {
@@ -1507,17 +1642,37 @@ internal fun Sim3DTab(
                                         }
                                         SimDetectStage.DOWN_REAPPROACH -> "TEARDROP RE-APPROACH (${flight.reapproachPhase} @ ${approachConfig.handoffAltM}m)"
                                         SimDetectStage.STAGE2_COAST -> "GRACE COAST (Hold Heading 1.5s)"
-                                        SimDetectStage.DUAL_SCAN -> "STAGE 1 ROUTE (WP${simWaypoints.getOrNull(flight.targetWpIdx)?.seq ?: 0})"
+                                        SimDetectStage.DUAL_SCAN -> "DUAL-CAM SCANNING (Past S2 Handoff)"
                                     }
                                     Text(steerText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE1F5FE))
                                 }
                             }
 
-                            // Spawn Virtual Target Scenarios
-                            Text("Spawn Virtual Target (Test Steering)", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            // S2 Handoff Gate Quick Actions & Virtual Target Scenarios
+                            Text("S2 Handoff & Virtual Net Targets", fontWeight = FontWeight.Bold, fontSize = 11.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
-                                    onClick = { spawnVirtualTargetRelative(aheadM = 145f, rightM = 28f, presetLabel = "Front Ahead") },
+                                    onClick = { spawnNetPastS2Handoff() },
+                                    enabled = simWaypoints.size >= 2,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00838F), contentColor = Color.White),
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Net Past S2", fontSize = 10.sp, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { jumpToS2Handoff() },
+                                    enabled = simWaypoints.size >= 2,
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Jump to S2", fontSize = 10.sp, maxLines = 1)
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = { spawnVirtualTargetRelative(aheadM = 175f, rightM = 22f, presetLabel = "Front Ahead") },
                                     enabled = simWaypoints.size >= 2,
                                     modifier = Modifier.weight(1f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
@@ -2346,11 +2501,13 @@ private fun DrawScope.drawSim3DScene(
                 baseC - fwd * hl - right * hw
             )
             val downFill = when {
+                !flight.s2HandoffReached -> Color(0x1426C6DA) // Stage 1 ORB nav only (S2 off)
                 flight.downSeesTarget -> Color(0x44CE93D8)
                 flight.downS2Paused -> Color(0x1490A4AE)
                 else -> Color(0x2866BB6A)
             }
             val downStroke = when {
+                !flight.s2HandoffReached -> Color(0x7726C6DA)
                 flight.downSeesTarget -> Color(0xEECE93D8)
                 flight.downS2Paused -> Color(0x5590A4AE)
                 else -> Color(0xAA66BB6A)
@@ -2358,7 +2515,7 @@ private fun DrawScope.drawSim3DScene(
             drawPoly3D(dQuad, downFill, downStroke, strokeW = 1.6f)
         }
 
-        // 2b. Front Camera forward detection cone on ground
+        // 2b. Front Camera forward detection cone (dim grey standby in STAGE1_NAV; bright cyan/orange after S2 handoff!)
         if (simS2CamMode != SimS2CamMode.DOWN) {
             val nearR = (aglM * 0.42f).coerceIn(22f, 55f)
             val farR = 175f
@@ -2371,8 +2528,16 @@ private fun DrawScope.drawSim3DScene(
                 baseC + fwd * farR - right * (farR * tanHalf)
             )
             val frontLocked = flight.detectStage == SimDetectStage.STAGE2_FRONT
-            val frontFill = if (frontLocked) Color(0x38FF7043) else Color(0x204FC3F7)
-            val frontStroke = if (frontLocked) Color(0xEEFF7043) else Color(0x884FC3F7)
+            val frontFill = when {
+                !flight.s2HandoffReached -> Color(0x0D90A4AE)
+                frontLocked -> Color(0x38FF7043)
+                else -> Color(0x224FC3F7)
+            }
+            val frontStroke = when {
+                !flight.s2HandoffReached -> Color(0x4490A4AE)
+                frontLocked -> Color(0xEEFF7043)
+                else -> Color(0x994FC3F7)
+            }
             drawPoly3D(fQuad, frontFill, frontStroke, strokeW = if (frontLocked) 2.2f else 1.5f)
         }
     }
@@ -2584,6 +2749,14 @@ private fun DrawScope.drawSim3DScene(
             else -> Color(0xFF4DD0E1)
         }
 
+        if (isS2) {
+            val gateColor = if (flight.s2HandoffReached) Color(0xFF66BB6A) else Color(0xFFFF9100)
+            val gateRing = (0 until 16).map { k ->
+                val a = k * (2f * PI.toFloat() / 16f)
+                Vec3(wp.pos.x + cos(a) * 30f, wpGroundY + 1.8f, wp.pos.z + sin(a) * 30f)
+            }
+            drawPoly3D(gateRing, gateColor.copy(alpha = 0.16f), gateColor.copy(alpha = 0.85f), strokeW = 2.0f)
+        }
         if (groundP != null && airP != null) {
             drawLine(pillarColor.copy(alpha = 0.7f), Offset(groundP.x, groundP.y), Offset(airP.x, airP.y), strokeWidth = 2.6f)
             drawCircle(pillarColor.copy(alpha = 0.55f), radius = 4.5f, center = Offset(groundP.x, groundP.y))
