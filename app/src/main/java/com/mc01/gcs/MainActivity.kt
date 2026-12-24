@@ -107,6 +107,15 @@ private const val KEY_MOTOR_CUT_DIST_M = "motor_cut_dist_m"
 private const val KEY_MIN_GO_AROUND_ALT_M = "min_go_around_alt_m"
 private const val KEY_S2_LOITER_RADIUS_M = "s2_loiter_radius_m"
 private const val KEY_S2_SEARCH_TIMEOUT_S = "s2_search_timeout_s"
+private const val KEY_AF_WEIGHT_G = "af_weight_g"
+private const val KEY_AF_SPAN_MM = "af_span_mm"
+private const val KEY_AF_LEN_MM = "af_len_mm"
+private const val KEY_AF_CHORD_MM = "af_chord_mm"
+private const val KEY_AF_TC_PCT = "af_tc_pct"
+private const val KEY_AF_SWEEP_DEG = "af_sweep_deg"
+private const val KEY_AF_CG_PCT = "af_cg_pct"
+private const val KEY_AF_MATERIAL = "af_material"
+private const val KEY_AF_SPAR = "af_spar"
 
 private enum class MapLayerMode(val label: String) {
     SATELLITE("SAT"),
@@ -184,7 +193,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.8 ($packageName)"
+            userAgentValue = "GS/0.9.9 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -216,7 +225,8 @@ private enum class GcsTab(val label: String) {
     MAP("Map"),
     TESTS("Tests"),
     VISION("Vision / S2"),
-    SIM3D("3D Sim")
+    SIM3D("3D Sim"),
+    AIRFRAME("Airframe")
 }
 
 @Composable
@@ -282,6 +292,21 @@ private fun GroundStationApp(
             )
         )
     }
+    var airframeSpec by remember {
+        mutableStateOf(
+            AirframeSpec(
+                weightGrams = prefs.getInt(KEY_AF_WEIGHT_G, 1350).coerceIn(150, 15000),
+                wingspanMm = prefs.getInt(KEY_AF_SPAN_MM, 1200).coerceIn(300, 4000),
+                lengthMm = prefs.getInt(KEY_AF_LEN_MM, 780).coerceIn(250, 3000),
+                meanChordMm = prefs.getInt(KEY_AF_CHORD_MM, 240).coerceIn(60, 700),
+                thicknessPct = prefs.getFloat(KEY_AF_TC_PCT, 12.0f).toDouble().coerceIn(7.0, 18.0),
+                sweepDeg = prefs.getFloat(KEY_AF_SWEEP_DEG, 18.0f).toDouble().coerceIn(0.0, 48.0),
+                cgMacPct = prefs.getFloat(KEY_AF_CG_PCT, 26.0f).toDouble().coerceIn(18.0, 38.0),
+                material = AirframeMaterial.fromStored(prefs.getString(KEY_AF_MATERIAL, null)),
+                spar = WingSparType.fromStored(prefs.getString(KEY_AF_SPAR, null))
+            )
+        )
+    }
 
     var apiClient by remember { mutableStateOf(initialClient) }
     var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
@@ -336,6 +361,21 @@ private fun GroundStationApp(
             .putInt(KEY_MIN_GO_AROUND_ALT_M, next.minGoAroundAltM)
             .putInt(KEY_S2_LOITER_RADIUS_M, next.loiterRadiusM)
             .putInt(KEY_S2_SEARCH_TIMEOUT_S, next.searchTimeoutSec)
+            .apply()
+    }
+
+    fun updateAirframeSpec(next: AirframeSpec) {
+        airframeSpec = next
+        prefs.edit()
+            .putInt(KEY_AF_WEIGHT_G, next.weightGrams)
+            .putInt(KEY_AF_SPAN_MM, next.wingspanMm)
+            .putInt(KEY_AF_LEN_MM, next.lengthMm)
+            .putInt(KEY_AF_CHORD_MM, next.meanChordMm)
+            .putFloat(KEY_AF_TC_PCT, next.thicknessPct.toFloat())
+            .putFloat(KEY_AF_SWEEP_DEG, next.sweepDeg.toFloat())
+            .putFloat(KEY_AF_CG_PCT, next.cgMacPct.toFloat())
+            .putString(KEY_AF_MATERIAL, next.material.name)
+            .putString(KEY_AF_SPAR, next.spar.name)
             .apply()
     }
 
@@ -525,6 +565,7 @@ private fun GroundStationApp(
                         GcsTab.TESTS -> Icons.Default.Build
                         GcsTab.VISION -> Icons.Default.Videocam
                         GcsTab.SIM3D -> Icons.Default.Flight
+                        GcsTab.AIRFRAME -> Icons.Default.Architecture
                     }
                     Tab(
                         selected = selectedTab == tab,
@@ -684,6 +725,20 @@ private fun GroundStationApp(
                                 Waypoint(3, c.latitude - 0.0005, c.longitude + 0.0028, 65, "NAV")
                             )
                             postStatus("Loaded 4-point demo route (S2 Handoff @ ${s2Alt}m AGL)")
+                        },
+                        onStatus = ::postStatus
+                    )
+
+                    GcsTab.AIRFRAME -> AirframeLabTab(
+                        mainHandler = mainHandler,
+                        frameType = frameType,
+                        aircraftName = aircraftName,
+                        weather = flightWeather,
+                        approachConfig = approachConfig,
+                        airframeSpec = airframeSpec,
+                        onAirframeSpecChange = ::updateAirframeSpec,
+                        onApplyApproachSpeed = { spd ->
+                            updateApproachConfig(approachConfig.copy(approachSpeedMs = spd))
                         },
                         onStatus = ::postStatus
                     )
@@ -3201,7 +3256,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.8")
+                            .header("User-Agent", "GS/0.9.9")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3330,7 +3385,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.8")
+                            .header("User-Agent", "GS/0.9.9")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

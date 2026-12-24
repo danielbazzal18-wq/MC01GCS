@@ -233,3 +233,53 @@ data class Stage2Config(
     val s2_loiter_radius_m: Int = 65,
     val s2_search_timeout_s: Int = 0
 )
+
+enum class AirframeMaterial(
+    val label: String,
+    val yieldMpa: Double,
+    val modulusGpa: Double,
+    val wallMm: Double
+) {
+    LW_PLA("LW-PLA", 9.5, 1.35, 0.55),
+    PLA_PLUS("PLA+", 22.0, 2.80, 0.65),
+    PETG("PETG", 24.0, 1.90, 0.65),
+    EPO_FOAM("EPO Foam", 1.1, 0.045, 4.00),
+    CARBON("Carbon", 380.0, 68.0, 0.80);
+
+    companion object {
+        fun fromStored(value: String?): AirframeMaterial =
+            entries.firstOrNull { it.name == value } ?: LW_PLA
+    }
+}
+
+enum class WingSparType(
+    val label: String,
+    val modulusGpa: Double,
+    val outerDiaMm: Double,
+    val innerDiaMm: Double,
+    val count: Int,
+    val yieldMpa: Double
+) {
+    NONE("No Spar", 0.0, 0.0, 0.0, 0, 1.0),
+    CARBON_6MM("CF 6mm", 70.0, 6.0, 4.0, 1, 420.0),
+    CARBON_8MM("CF 8mm", 70.0, 8.0, 6.0, 1, 420.0),
+    CARBON_10MM("CF 10mm", 70.0, 10.0, 8.0, 1, 420.0),
+    DUAL_8MM("2x CF 8mm", 70.0, 8.0, 6.0, 2, 420.0);
+
+    companion object {
+        fun fromStored(value: String?): WingSparType =
+            entries.firstOrNull { it.name == value } ?: CARBON_8MM
+    }
+}
+
+data class AirframeSpec(
+    val weightGrams: Int = 1350,
+    val wingspanMm: Int = 1200,
+    val lengthMm: Int = 780,
+    val meanChordMm: Int = 240,
+    val thicknessPct: Double = 12.0,
+    val sweepDeg: Double = 18.0,
+    val cgMacPct: Double = 26.0,
+    val material: AirframeMaterial = AirframeMaterial.LW_PLA,
+    val spar: WingSparType = WingSparType.CARBON_8MM
+)
