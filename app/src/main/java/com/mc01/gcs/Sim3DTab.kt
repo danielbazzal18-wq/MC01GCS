@@ -151,8 +151,9 @@ private data class SimFlightState(
     val frontConsecHits: Int = 0,
     val downConsecHits: Int = 0,
     val lastFrontHitSimT: Float = -10f,
+    val reapproachBasePos: Vec3? = null,
     val reapproachOutboundPos: Vec3? = null,
-    val reapproachPhase: String = "IDLE", // "OUTBOUND", "INBOUND", "IDLE"
+    val reapproachPhase: String = "IDLE", // "BASE", "OUTBOUND", "INBOUND", "IDLE"
     val distToVirtualTargetM: Float = 0f,
     val detectSteerBearingErrDeg: Float = 0f,
     val motorCutActive: Boolean = false,
@@ -327,6 +328,7 @@ internal fun Sim3DTab(
             downS2Paused = (simS2CamMode == SimS2CamMode.FRONT),
             frontConsecHits = 0,
             downConsecHits = 0,
+            reapproachBasePos = null,
             reapproachOutboundPos = null,
             reapproachPhase = "IDLE",
             motorCutActive = false,
@@ -414,33 +416,48 @@ internal fun Sim3DTab(
             val appCfg = latestApproach
             val handoffAltF = appCfg.handoffAltM.toFloat()
             val captureAltF = appCfg.captureAltM.toFloat()
+            val netTiltRad = Math.toRadians(appCfg.netAngleDeg.toDouble()).toFloat()
             val glideSlopeRad = Math.toRadians(appCfg.glideSlopeDeg).toFloat()
             val cutDistF = appCfg.motorCutDistM.toFloat()
             val netTopM = max(3.5f, captureAltF + 2.2f)
+            val netHalfW = 7.0f
             val glideSlopeLenM = ((handoffAltF - captureAltF).coerceAtLeast(10f) / tan(glideSlopeRad).coerceAtLeast(0.08f))
-            val frontRangeMax = max(250f, glideSlopeLenM + 75f)
+            val frontRangeMax = max(260f, glideSlopeLenM + 85f)
+
+            val appFwdX = sin(vTgt.approachHeadingRad)
+            val appFwdZ = cos(vTgt.approachHeadingRad)
+            val appRightX = cos(vTgt.approachHeadingRad)
+            val appRightZ = -sin(vTgt.approachHeadingRad)
+
+            fun netSignedDist(p: Vec3): Float {
+                val uFwd = (p.x - vTgt.pos.x) * appFwdX + (p.z - vTgt.pos.z) * appFwdZ
+                val uUp = p.y - (vTgt.pos.y + captureAltF)
+                return uFwd * sin(netTiltRad) - uUp * cos(netTiltRad)
+            }
 
             var frontSees = false
             var downSees = false
             var distToVTgt = 0f
-            var prevFwdToTgt = 0f
             var prevRightToTgt = 0f
+            var onOpenNetSide = true
+            var hdgAlignedWithNet = true
 
             if (vTgtVisible) {
                 val tx = vTgt.pos.x - cur.pos.x
                 val tz = vTgt.pos.z - cur.pos.z
                 distToVTgt = hypot(tx.toDouble(), tz.toDouble()).toFloat()
 
-                // Express target horizontal offset in aircraft heading frame (fwd, right)
                 val sinH = sin(cur.headingRad)
                 val cosH = cos(cur.headingRad)
                 val fwdComp = tx * sinH + tz * cosH
                 val rightComp = tx * cosH - tz * sinH
-                prevFwdToTgt = fwdComp
                 prevRightToTgt = rightComp
 
-                // Front camera FOV: scales blind spot down smoothly to 1.5m as aircraft descends into the net
-                val frontRangeMin = (aglM * 0.45f).coerceIn(1.5f, 35f)
+                // For a fixed recovery net, ensure front capture approaches the open face (not behind the net)
+                onOpenNetSide = (tx * appFwdX + tz * appFwdZ) > 0f
+                hdgAlignedWithNet = (sinH * appFwdX + cosH * appFwdZ) > 0.45f
+
+                val frontRangeMin = (aglM * 0.45f).coerceIn(1.0f, 35f)
                 val bearingRad = atan2(rightComp, fwdComp)
                 if (latestS2Mode != SimS2CamMode.DOWN &&
                     fwdComp > frontRangeMin &&
@@ -450,7 +467,7 @@ internal fun Sim3DTab(
                     frontSees = true
                 }
 
-                // Downward OV9281 FOV: ~75 deg HFOV x 58 deg VFOV projected on ground directly beneath plane
+                // Downward OV9281 sees the 45 deg net face + flat ground X apron beneath the aircraft
                 val downAgl = aglM.coerceAtLeast(12f)
                 val downHalfW = downAgl * tan(Math.toRadians(37.5)).toFloat()
                 val downHalfL = downAgl * tan(Math.toRadians(29.0)).toFloat()
@@ -466,28 +483,29 @@ internal fun Sim3DTab(
             var nextFrontHits = cur.frontConsecHits
             var nextDownHits = cur.downConsecHits
             var nextLastFrontHit = cur.lastFrontHitSimT
+            var nextReappBase = cur.reapproachBasePos
             var nextReappOut = cur.reapproachOutboundPos
             var nextReappPhase = cur.reapproachPhase
             var nextMotorCut = cur.motorCutActive
             var nextCaptureAgl = cur.captureAglM
             var nextOrbitAngle = cur.orbitAngleRad
 
-            fun buildTeardropOutbound(): Vec3 {
-                val hdg = cur.headingRad
-                val fwdX = sin(hdg)
-                val fwdZ = cos(hdg)
-                val rightX = cos(hdg)
-                val rightZ = -sin(hdg)
-                val latSign = if (prevRightToTgt >= 0f) 1f else -1f
-                // Ensure outbound leg gives enough horizontal distance for a clean glideSlopeDeg descent!
+            fun buildAlignedReapproach(): Pair<Vec3, Vec3> {
                 val outDist = if (appCfg.approachMode == ApproachMode.NET_CAPTURE) {
-                    max(latestReappOffset, glideSlopeLenM + 45f)
+                    max(latestReappOffset, glideSlopeLenM + 55f)
                 } else {
                     latestReappOffset
                 }
-                val ox = vTgt.pos.x + fwdX * outDist + rightX * (55f * latSign)
-                val oz = vTgt.pos.z + fwdZ * outDist + rightZ * (55f * latSign)
-                return Vec3(ox, vTgt.pos.y + handoffAltF, oz)
+                val sideSign = if ((cur.pos.x - vTgt.pos.x) * appRightX + (cur.pos.z - vTgt.pos.z) * appRightZ >= 0f) 1f else -1f
+                // Base turn point off to the side, then IAF straight out in front of the open net face
+                val baseX = vTgt.pos.x - appFwdX * (outDist * 0.55f) + appRightX * (95f * sideSign)
+                val baseZ = vTgt.pos.z - appFwdZ * (outDist * 0.55f) + appRightZ * (95f * sideSign)
+                val iafX = vTgt.pos.x - appFwdX * outDist
+                val iafZ = vTgt.pos.z - appFwdZ * outDist
+                return Pair(
+                    Vec3(baseX, vTgt.pos.y + handoffAltF, baseZ),
+                    Vec3(iafX, vTgt.pos.y + handoffAltF, iafZ)
+                )
             }
 
             if (cur.detectStage == SimDetectStage.NET_CAPTURED) {
@@ -495,11 +513,18 @@ internal fun Sim3DTab(
                 break
             }
 
+            val allowFrontLockNow = frontSees && (
+                appCfg.approachMode != ApproachMode.NET_CAPTURE ||
+                    cur.detectStage == SimDetectStage.STAGE2_FRONT ||
+                    (onOpenNetSide && hdgAlignedWithNet)
+                )
+
             if (!vTgt.enabled) {
                 nextStage = SimDetectStage.DUAL_SCAN
                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                 nextFrontHits = 0
                 nextDownHits = 0
+                nextReappBase = null
                 nextReappOut = null
                 nextReappPhase = "IDLE"
                 nextMotorCut = false
@@ -514,7 +539,7 @@ internal fun Sim3DTab(
                 nextStage = SimDetectStage.STAGE2_FRONT
                 nextDownPaused = true
                 nextMotorCut = true
-            } else if (frontSees) {
+            } else if (allowFrontLockNow) {
                 nextFrontHits += 1
                 nextDownHits = 0
                 nextLastFrontHit = simT
@@ -526,17 +551,19 @@ internal fun Sim3DTab(
                         reqSlopeDeg > max(appCfg.glideSlopeDeg + 7.0, 19.0)
 
                     if (tooHighForDirectNet) {
-                        // Too high for a safe direct net glide -> teardrop out & descend to handoffAltM first!
-                        nextReappOut = buildTeardropOutbound()
-                        nextReappPhase = "OUTBOUND"
+                        val (bPt, iPt) = buildAlignedReapproach()
+                        nextReappBase = bPt
+                        nextReappOut = iPt
+                        nextReappPhase = "BASE"
                         nextStage = SimDetectStage.DOWN_REAPPROACH
                         nextDownPaused = true
                         nextFrontHits = 0
                         nextMotorCut = false
-                        onStatus("Too high (${aglM.roundToInt()}m @ ${distToVTgt.roundToInt()}m) — teardrop descent to ${appCfg.handoffAltM}m")
+                        onStatus("Too high (${aglM.roundToInt()}m @ ${distToVTgt.roundToInt()}m) — aligning onto ${appCfg.netAngleDeg}° net final")
                     } else {
                         nextStage = SimDetectStage.STAGE2_FRONT
                         nextDownPaused = true
+                        nextReappBase = null
                         nextReappOut = null
                         nextReappPhase = "IDLE"
                         if (appCfg.approachMode == ApproachMode.NET_CAPTURE &&
@@ -570,16 +597,23 @@ internal fun Sim3DTab(
                     SimDetectStage.DOWN_REAPPROACH -> {
                         nextDownPaused = true
                         nextMotorCut = false
+                        val basePt = cur.reapproachBasePos
                         val outPt = cur.reapproachOutboundPos
-                        if (outPt != null && cur.reapproachPhase == "OUTBOUND") {
+                        if (cur.reapproachPhase == "BASE" && basePt != null) {
+                            val dBase = hypot((basePt.x - cur.pos.x).toDouble(), (basePt.z - cur.pos.z).toDouble()).toFloat()
+                            if (dBase < 38f) {
+                                nextReappPhase = "OUTBOUND"
+                            }
+                        } else if (cur.reapproachPhase == "OUTBOUND" && outPt != null) {
                             val dOut = hypot((outPt.x - cur.pos.x).toDouble(), (outPt.z - cur.pos.z).toDouble()).toFloat()
                             if (dOut < 35f) {
                                 nextReappPhase = "INBOUND"
                             }
                         } else if (cur.reapproachPhase == "INBOUND") {
-                            if (distToVTgt < 26f) {
+                            if (distToVTgt < 24f) {
                                 nextStage = SimDetectStage.DUAL_SCAN
                                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                                nextReappBase = null
                                 nextReappOut = null
                                 nextReappPhase = "IDLE"
                             }
@@ -591,8 +625,10 @@ internal fun Sim3DTab(
                         if (downSees) {
                             nextDownHits += 1
                             if (nextDownHits >= 2) {
-                                nextReappOut = buildTeardropOutbound()
-                                nextReappPhase = if (latestFrame.isMultirotor) "INBOUND" else "OUTBOUND"
+                                val (bPt, iPt) = buildAlignedReapproach()
+                                nextReappBase = bPt
+                                nextReappOut = iPt
+                                nextReappPhase = if (latestFrame.isMultirotor) "INBOUND" else "BASE"
                                 nextStage = SimDetectStage.DOWN_REAPPROACH
                                 nextDownPaused = true
                                 nextDownHits = 0
@@ -607,7 +643,7 @@ internal fun Sim3DTab(
                 }
             }
 
-            // ---------- 3. Compute Active Guidance Target (Route vs Teardrop vs Net-Capture / Hold / Orbit) ----------
+            // ---------- 3. Compute Active Guidance Target (Route vs Aligned Re-Approach vs Net Capture) ----------
             val steerTargetPos: Vec3 = when (nextStage) {
                 SimDetectStage.STAGE2_FRONT -> {
                     when (appCfg.approachMode) {
@@ -633,10 +669,10 @@ internal fun Sim3DTab(
                 }
 
                 SimDetectStage.DOWN_REAPPROACH -> {
-                    if (nextReappPhase == "OUTBOUND" && nextReappOut != null) {
-                        nextReappOut
-                    } else {
-                        Vec3(vTgt.pos.x, vTgt.pos.y + handoffAltF, vTgt.pos.z)
+                    when {
+                        nextReappPhase == "BASE" && nextReappBase != null -> nextReappBase
+                        nextReappPhase == "OUTBOUND" && nextReappOut != null -> nextReappOut
+                        else -> Vec3(vTgt.pos.x, vTgt.pos.y + handoffAltF, vTgt.pos.z)
                     }
                 }
 
@@ -738,14 +774,17 @@ internal fun Sim3DTab(
                 val maxPitch = 0.36f
                 val desiredPitch = if (nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE && vTgt.enabled) {
                     val targetNetY = vTgt.pos.y + captureAltF
-                    val idealSlopeY = targetNetY + distToVTgt * tan(glideSlopeRad)
-                    val losPitch = atan2(targetNetY - cur.pos.y, distToVTgt.coerceAtLeast(1.5f))
-                    val slopeCorrection = (idealSlopeY - cur.pos.y) * 0.025f
-                    (losPitch + slopeCorrection + turbPitch * 0.5f).coerceIn(-0.34f, 0.28f)
+                    val idealSlopeY = min(vTgt.pos.y + handoffAltF, targetNetY + distToVTgt * tan(glideSlopeRad))
+                    val aimY = if (distToVTgt < 65f) targetNetY else (targetNetY * 0.65f + idealSlopeY * 0.35f)
+                    val pathAngle = atan2(aimY - cur.pos.y, distToVTgt.coerceAtLeast(0.8f)).coerceIn(-0.34f, 0.25f)
+                    val estGndSpd = hypot((effAirspeed * sin(newHeading) + windVx).toDouble(), (effAirspeed * cos(newHeading) + windVz).toDouble()).toFloat().coerceAtLeast(6f)
+                    val reqVy = estGndSpd * tan(pathAngle)
+                    val sinP = (reqVy / effAirspeed.coerceAtLeast(6f)).coerceIn(-0.36f, 0.30f)
+                    (asin(sinP) + turbPitch * 0.35f).coerceIn(-0.36f, 0.30f)
                 } else {
                     (altErr * 0.028f + turbPitch).coerceIn(-maxPitch, maxPitch)
                 }
-                newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 5.5f)
+                newPitch = cur.pitchRad + (desiredPitch - cur.pitchRad) * min(1f, dt * 7.5f)
 
                 val airVx = effAirspeed * cos(newPitch) * sin(newHeading)
                 val airVz = effAirspeed * cos(newPitch) * cos(newHeading)
@@ -757,12 +796,12 @@ internal fun Sim3DTab(
             val nextX = cur.pos.x + vx * dt
             val nextZ = cur.pos.z + vz * dt
             val floorAgl = if (nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE) {
-                max(1.0f, captureAltF - 0.5f)
+                0.25f
             } else {
                 12f
             }
             val nextY = (cur.pos.y + vy * dt).coerceAtLeast(planeGroundY + floorAgl)
-            val nextPos = Vec3(nextX, nextY, nextZ)
+            var nextPos = Vec3(nextX, nextY, nextZ)
             val actualTrackRad = atan2(vx, vz)
             val actualGroundSpeed = hypot(vx.toDouble(), vz.toDouble()).toFloat()
 
@@ -779,35 +818,41 @@ internal fun Sim3DTab(
                 }
             }
 
-            // Check true 3D Net Capture (both horizontal AND vertical net window!) or Overfly completion
+            // Check exact 3D Net-Plane Intersection (45° Angled Ramp OR 90° Vertical) or Overfly completion
             if (nextStage == SimDetectStage.STAGE2_FRONT && vTgt.enabled) {
-                val postDist = hypot((vTgt.pos.x - nextX).toDouble(), (vTgt.pos.z - nextZ).toDouble()).toFloat()
-                val postAglOverNet = (nextY - vTgt.pos.y).coerceAtLeast(0f)
-                val sinN = sin(newHeading)
-                val cosN = cos(newHeading)
-                val postFwd = (vTgt.pos.x - nextX) * sinN + (vTgt.pos.z - nextZ) * cosN
-                val postRight = (vTgt.pos.x - nextX) * cosN - (vTgt.pos.z - nextZ) * sinN
-                val crossedNetPlane = (prevFwdToTgt > 0f && postFwd <= 0f && abs(postRight) <= 7.5f)
+                val postDist = hypot((vTgt.pos.x - nextPos.x).toDouble(), (vTgt.pos.z - nextPos.z).toDouble()).toFloat()
+                val postAglOverNet = (nextPos.y - vTgt.pos.y).coerceAtLeast(0f)
 
                 if (appCfg.approachMode == ApproachMode.NET_CAPTURE) {
                     if (cutDistF > 0f && postDist <= cutDistF && postAglOverNet <= netTopM + 6.0f) {
                         nextMotorCut = true
                     }
-                    if (postDist <= 3.5f || crossedNetPlane) {
-                        if (postAglOverNet <= netTopM) {
-                            nextStage = SimDetectStage.NET_CAPTURED
-                            nextMotorCut = true
-                            nextCaptureAgl = postAglOverNet
-                            isPlaying = false
-                            onStatus("NET CAPTURED! Impact @ ${fmt(nextCaptureAgl.toDouble(), 1)}m AGL (Net set ${fmt(appCfg.captureAltM, 1)}m)")
-                        } else {
-                            // Passed over the top of the net (too high!) -> abort & teardrop re-approach!
-                            nextReappOut = buildTeardropOutbound()
-                            nextReappPhase = "OUTBOUND"
-                            nextStage = SimDetectStage.DOWN_REAPPROACH
-                            nextDownPaused = true
-                            nextMotorCut = false
-                            onStatus("Overshot net too high (${fmt(postAglOverNet.toDouble(), 1)}m > ${fmt(netTopM.toDouble(), 1)}m) — teardrop re-approach")
+                    val d0 = netSignedDist(cur.pos)
+                    val d1 = netSignedDist(nextPos)
+                    if (d0 <= 0f && d1 >= 0f && (d1 - d0) > 1e-4f) {
+                        val hitFrac = ((-d0) / (d1 - d0)).coerceIn(0f, 1f)
+                        val hitPos = cur.pos + (nextPos - cur.pos) * hitFrac
+                        val hitRight = (hitPos.x - vTgt.pos.x) * appRightX + (hitPos.z - vTgt.pos.z) * appRightZ
+                        val hitAgl = (hitPos.y - vTgt.pos.y).coerceAtLeast(0f)
+                        if (abs(hitRight) <= netHalfW + 0.5f) {
+                            if (hitAgl <= netTopM) {
+                                nextPos = hitPos
+                                nextStage = SimDetectStage.NET_CAPTURED
+                                nextMotorCut = true
+                                nextCaptureAgl = hitAgl
+                                isPlaying = false
+                                onStatus("NET CAPTURED (${appCfg.netAngleDeg}°) @ ${fmt(hitAgl.toDouble(), 2)}m AGL (Target ${fmt(appCfg.captureAltM, 1)}m)")
+                            } else {
+                                // Passed over the top of the net -> abort & align for another pass
+                                val (bPt, iPt) = buildAlignedReapproach()
+                                nextReappBase = bPt
+                                nextReappOut = iPt
+                                nextReappPhase = "BASE"
+                                nextStage = SimDetectStage.DOWN_REAPPROACH
+                                nextDownPaused = true
+                                nextMotorCut = false
+                                onStatus("Overshot net (${fmt(hitAgl.toDouble(), 1)}m > ${fmt(netTopM.toDouble(), 1)}m) — re-approaching")
+                            }
                         }
                     }
                 } else if (appCfg.approachMode == ApproachMode.OVERFLY_HOLD && postDist < 18f) {
@@ -891,6 +936,7 @@ internal fun Sim3DTab(
                 frontConsecHits = nextFrontHits,
                 downConsecHits = nextDownHits,
                 lastFrontHitSimT = nextLastFrontHit,
+                reapproachBasePos = nextReappBase,
                 reapproachOutboundPos = nextReappOut,
                 reapproachPhase = nextReappPhase,
                 distToVirtualTargetM = distToVTgt,
@@ -1582,6 +1628,7 @@ internal fun Sim3DTab(
                                                 handoff_alt_m = approachConfig.handoffAltM,
                                                 approach_mode = approachConfig.approachMode.name,
                                                 capture_alt_m = approachConfig.captureAltM,
+                                                net_angle_deg = approachConfig.netAngleDeg,
                                                 glide_slope_deg = approachConfig.glideSlopeDeg,
                                                 approach_speed_ms = approachConfig.approachSpeedMs,
                                                 motor_cut_dist_m = approachConfig.motorCutDistM,
@@ -1600,6 +1647,20 @@ internal fun Sim3DTab(
                             }
 
                             if (approachConfig.approachMode == ApproachMode.NET_CAPTURE) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text("Net Tilt:", fontSize = 10.sp)
+                                    listOf(Pair(45, "45° Angled"), Pair(90, "90° Vertical")).forEach { (deg, lbl) ->
+                                        FilterChip(
+                                            selected = approachConfig.netAngleDeg == deg,
+                                            onClick = { onApproachConfigChange(approachConfig.copy(netAngleDeg = deg)) },
+                                            label = { Text(lbl, fontSize = 10.sp) },
+                                            modifier = Modifier.height(26.dp)
+                                        )
+                                    }
+                                }
                                 Text(
                                     "Net Alt: ${fmt(approachConfig.captureAltM, 1)}m  •  Glide: ${fmt(approachConfig.glideSlopeDeg, 0)}°  •  Spd: ${fmt(approachConfig.approachSpeedMs, 0)} m/s",
                                     style = MaterialTheme.typography.bodySmall
@@ -2344,38 +2405,85 @@ private fun DrawScope.drawSim3DScene(
         val pNetCenter = project(Vec3(virtualTarget.pos.x, netCenterY, virtualTarget.pos.z))
 
         if (approachConfig.approachMode == ApproachMode.NET_CAPTURE) {
-            // Draw 3D Recovery Net upright frame perpendicular to approach bearing
+            // Draw 3D Recovery Net (45° Angled Ramp or 90° Vertical) + Ground "X" Apron for Downward Cam
+            val appFwd = Vec3(sin(virtualTarget.approachHeadingRad), 0f, cos(virtualTarget.approachHeadingRad))
+            val appBack = Vec3(-appFwd.x, 0f, -appFwd.z)
             val netRight = Vec3(cos(virtualTarget.approachHeadingRad), 0f, -sin(virtualTarget.approachHeadingRad))
             val netHalfW = 7.0f
-            val netH = max(3.5f, approachConfig.captureAltM.toFloat() + 2.2f)
-            val bl = Vec3(virtualTarget.pos.x, tgtGroundY, virtualTarget.pos.z) - netRight * netHalfW
-            val br = Vec3(virtualTarget.pos.x, tgtGroundY, virtualTarget.pos.z) + netRight * netHalfW
-            val tr = br + Vec3(0f, netH, 0f)
-            val tl = bl + Vec3(0f, netH, 0f)
+            val capAlt = approachConfig.captureAltM.toFloat()
+            val netH = max(3.5f, capAlt + 2.2f)
+            val invTanTilt = if (approachConfig.netAngleDeg == 45) 1.0f else 0.0f
 
-            val netFill = if (flight.detectStage == SimDetectStage.NET_CAPTURED) Color(0x6666BB6A) else Color(0x44FF7043)
+            // Bottom edge anchored in front (-capAlt * invTanTilt), top edge leaned back (+(netH - capAlt) * invTanTilt)
+            // so the configured aim point (virtualTarget.pos + captureAltM) sits EXACTLY on the net face!
+            val baseCenter = Vec3(virtualTarget.pos.x, tgtGroundY, virtualTarget.pos.z) + appFwd * (-capAlt * invTanTilt)
+            val topCenter = Vec3(virtualTarget.pos.x, tgtGroundY + netH, virtualTarget.pos.z) + appFwd * ((netH - capAlt) * invTanTilt)
+
+            val bl = baseCenter - netRight * netHalfW
+            val br = baseCenter + netRight * netHalfW
+            val tr = topCenter + netRight * netHalfW
+            val tl = topCenter - netRight * netHalfW
+
+            // 1. Flat Ground "X" Apron right in front of the net base (for downward OV9281 visibility)
+            val apronFront = baseCenter + appBack * 7.5f + Vec3(0f, 0.35f, 0f)
+            val apronBack = baseCenter + appBack * 0.6f + Vec3(0f, 0.35f, 0f)
+            val aFL = apronFront - netRight * 3.6f
+            val aFR = apronFront + netRight * 3.6f
+            val aBR = apronBack + netRight * 3.6f
+            val aBL = apronBack - netRight * 3.6f
+            drawPoly3D(listOf(aFL, aFR, aBR, aBL), Color(0x55FF6D00), Color(0xDDFFD180), strokeW = 1.6f)
+            val pAFL = project(aFL); val pAFR = project(aFR); val pABR = project(aBR); val pABL = project(aBL)
+            if (pAFL != null && pABR != null) {
+                drawLine(Color(0xEEFFFFFF), Offset(pAFL.x, pAFL.y), Offset(pABR.x, pABR.y), strokeWidth = 2.2f)
+            }
+            if (pAFR != null && pABL != null) {
+                drawLine(Color(0xEEFFFFFF), Offset(pAFR.x, pAFR.y), Offset(pABL.x, pABL.y), strokeWidth = 2.2f)
+            }
+
+            // 2. Rear support struts when angled at 45°
+            if (approachConfig.netAngleDeg == 45) {
+                val tlGround = Vec3(tl.x, tgtGroundY, tl.z)
+                val trGround = Vec3(tr.x, tgtGroundY, tr.z)
+                val pTL = project(tl); val pTLG = project(tlGround)
+                val pTR = project(tr); val pTRG = project(trGround)
+                if (pTL != null && pTLG != null) drawLine(Color(0xCCCFD8DC), Offset(pTL.x, pTL.y), Offset(pTLG.x, pTLG.y), strokeWidth = 2.2f)
+                if (pTR != null && pTRG != null) drawLine(Color(0xCCCFD8DC), Offset(pTR.x, pTR.y), Offset(pTRG.x, pTRG.y), strokeWidth = 2.2f)
+            }
+
+            // 3. Main 3D Recovery Net face (45° ramp or 90° upright)
+            val netFill = if (flight.detectStage == SimDetectStage.NET_CAPTURED) Color(0x6666BB6A) else Color(0x48FF7043)
             val netStroke = if (flight.detectStage == SimDetectStage.NET_CAPTURED) Color(0xFF69F0AE) else Color(0xFFFFAB40)
             drawPoly3D(listOf(bl, br, tr, tl), netFill, netStroke, strokeW = 2.8f)
 
-            // Draw inner net mesh cross-lines
+            // Inner mesh lines along the sloped plane
             for (k in 1..3) {
                 val frac = k / 4f
-                val mL = project(bl + Vec3(0f, netH * frac, 0f))
-                val mR = project(br + Vec3(0f, netH * frac, 0f))
+                val mL = project(bl + (tl - bl) * frac)
+                val mR = project(br + (tr - br) * frac)
                 if (mL != null && mR != null) {
                     drawLine(netStroke.copy(alpha = 0.55f), Offset(mL.x, mL.y), Offset(mR.x, mR.y), strokeWidth = 1.2f)
                 }
-                val vBot = project(bl + netRight * (netHalfW * 2f * frac))
-                val vTop = project(tl + netRight * (netHalfW * 2f * frac))
+                val vBot = project(bl + (br - bl) * frac)
+                val vTop = project(tl + (tr - tl) * frac)
                 if (vBot != null && vTop != null) {
                     drawLine(netStroke.copy(alpha = 0.55f), Offset(vBot.x, vBot.y), Offset(vTop.x, vTop.y), strokeWidth = 1.2f)
                 }
             }
 
-            // Draw ideal glide-slope approach corridor extending back from the net center
-            val appBack = Vec3(-sin(virtualTarget.approachHeadingRad), 0f, -cos(virtualTarget.approachHeadingRad))
+            // High-visibility "X" target marker centered on the net face at captureAltM
+            val aimFrac = (capAlt / netH).coerceIn(0.15f, 0.85f)
+            val xSpan = 0.16f
+            val xBL = bl + (tl - bl) * (aimFrac - xSpan).coerceAtLeast(0.05f) + (br - bl) * 0.36f
+            val xTR = bl + (tl - bl) * (aimFrac + xSpan).coerceAtMost(0.95f) + (br - bl) * 0.64f
+            val xBR = bl + (tl - bl) * (aimFrac - xSpan).coerceAtLeast(0.05f) + (br - bl) * 0.64f
+            val xTL = bl + (tl - bl) * (aimFrac + xSpan).coerceAtMost(0.95f) + (br - bl) * 0.36f
+            val pxBL = project(xBL); val pxTR = project(xTR); val pxBR = project(xBR); val pxTL = project(xTL)
+            if (pxBL != null && pxTR != null) drawLine(Color(0xFFFFEA00), Offset(pxBL.x, pxBL.y), Offset(pxTR.x, pxTR.y), strokeWidth = 2.6f)
+            if (pxBR != null && pxTL != null) drawLine(Color(0xFFFFEA00), Offset(pxBR.x, pxBR.y), Offset(pxTL.x, pxTL.y), strokeWidth = 2.6f)
+
+            // 4. Ideal glide-slope approach corridor extending back from the net aim point
             val glideLen = ((approachConfig.handoffAltM - approachConfig.captureAltM).coerceAtLeast(10.0) /
-                tan(Math.toRadians(approachConfig.glideSlopeDeg)).coerceAtLeast(0.08)).toFloat().coerceIn(40f, 220f)
+                tan(Math.toRadians(approachConfig.glideSlopeDeg)).coerceAtLeast(0.08)).toFloat().coerceIn(40f, 240f)
             val glideStart = Vec3(virtualTarget.pos.x, netCenterY, virtualTarget.pos.z) +
                 appBack * glideLen + Vec3(0f, (approachConfig.handoffAltM - approachConfig.captureAltM).toFloat().coerceAtLeast(8f), 0f)
             val pGlideStart = project(glideStart)
@@ -2400,15 +2508,26 @@ private fun DrawScope.drawSim3DScene(
             )
         }
 
-        // Draw 3D Teardrop Re-Approach Path (Aircraft -> Outbound Point -> Inbound to Target)
+        // Draw 3D Aligned Re-Approach Path (Aircraft -> Base -> IAF -> Final to Net)
+        val baseRePos = flight.reapproachBasePos
         val outPos = flight.reapproachOutboundPos
         if (flight.detectStage == SimDetectStage.DOWN_REAPPROACH && outPos != null) {
             val outGround = grid?.let { sampleGridHeight(it, outPos.x, outPos.z) } ?: 0f
             val outVis = scaledAirPos(outPos, outGround)
-            val tgtAirVis = Vec3(virtualTarget.pos.x, max(tgtGroundY + 55f, planeVisPos.y), virtualTarget.pos.z)
+            val tgtAirVis = Vec3(virtualTarget.pos.x, tgtGroundY + approachConfig.handoffAltM.toFloat(), virtualTarget.pos.z)
             val pOut = project(outVis)
             val pTgtAir = project(tgtAirVis)
-            if (planeCenter != null && pOut != null && flight.reapproachPhase == "OUTBOUND") {
+            if (baseRePos != null && flight.reapproachPhase == "BASE") {
+                val baseGround = grid?.let { sampleGridHeight(it, baseRePos.x, baseRePos.z) } ?: 0f
+                val pBaseRe = project(scaledAirPos(baseRePos, baseGround))
+                if (planeCenter != null && pBaseRe != null) {
+                    drawLine(Color(0xEEE040FB), Offset(planeCenter.x, planeCenter.y), Offset(pBaseRe.x, pBaseRe.y), strokeWidth = 3.0f, cap = StrokeCap.Round)
+                }
+                if (pBaseRe != null && pOut != null) {
+                    drawCircle(Color(0xFFCE93D8), radius = 5.5f, center = Offset(pBaseRe.x, pBaseRe.y))
+                    drawLine(Color(0xEEE040FB), Offset(pBaseRe.x, pBaseRe.y), Offset(pOut.x, pOut.y), strokeWidth = 3.0f, cap = StrokeCap.Round)
+                }
+            } else if (planeCenter != null && pOut != null && flight.reapproachPhase == "OUTBOUND") {
                 drawLine(Color(0xEEE040FB), Offset(planeCenter.x, planeCenter.y), Offset(pOut.x, pOut.y), strokeWidth = 3.2f, cap = StrokeCap.Round)
             }
             if (pOut != null && pTgtAir != null) {

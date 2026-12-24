@@ -100,6 +100,7 @@ private const val KEY_WEATHER_AUTO_ADJUST = "weather_auto_adjust"
 private const val KEY_APPROACH_MODE = "approach_mode"
 private const val KEY_S2_HANDOFF_ALT_M = "s2_handoff_alt_m"
 private const val KEY_CAPTURE_ALT_M = "capture_alt_m"
+private const val KEY_NET_ANGLE_DEG = "net_angle_deg"
 private const val KEY_GLIDE_SLOPE_DEG = "glide_slope_deg"
 private const val KEY_APPROACH_SPEED_MS = "approach_speed_ms"
 private const val KEY_MOTOR_CUT_DIST_M = "motor_cut_dist_m"
@@ -181,7 +182,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.5 ($packageName)"
+            userAgentValue = "GS/0.9.6 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -268,7 +269,8 @@ private fun GroundStationApp(
             ApproachConfig(
                 approachMode = ApproachMode.fromStored(prefs.getString(KEY_APPROACH_MODE, null)),
                 handoffAltM = prefs.getInt(KEY_S2_HANDOFF_ALT_M, 35).coerceIn(15, 120),
-                captureAltM = prefs.getFloat(KEY_CAPTURE_ALT_M, 3.0f).toDouble().coerceIn(1.0, 20.0),
+                captureAltM = prefs.getFloat(KEY_CAPTURE_ALT_M, 2.0f).toDouble().coerceIn(1.0, 20.0),
+                netAngleDeg = if (prefs.getInt(KEY_NET_ANGLE_DEG, 45) == 90) 90 else 45,
                 glideSlopeDeg = prefs.getFloat(KEY_GLIDE_SLOPE_DEG, 10.0f).toDouble().coerceIn(5.0, 22.0),
                 approachSpeedMs = prefs.getFloat(KEY_APPROACH_SPEED_MS, 15.0f).toDouble().coerceIn(10.0, 26.0),
                 motorCutDistM = prefs.getInt(KEY_MOTOR_CUT_DIST_M, 12).coerceIn(0, 45),
@@ -323,6 +325,7 @@ private fun GroundStationApp(
             .putString(KEY_APPROACH_MODE, next.approachMode.name)
             .putInt(KEY_S2_HANDOFF_ALT_M, next.handoffAltM)
             .putFloat(KEY_CAPTURE_ALT_M, next.captureAltM.toFloat())
+            .putInt(KEY_NET_ANGLE_DEG, next.netAngleDeg)
             .putFloat(KEY_GLIDE_SLOPE_DEG, next.glideSlopeDeg.toFloat())
             .putFloat(KEY_APPROACH_SPEED_MS, next.approachSpeedMs.toFloat())
             .putInt(KEY_MOTOR_CUT_DIST_M, next.motorCutDistM)
@@ -2736,6 +2739,22 @@ private fun VisionStage2Tab(
                         )
                     }
                 }
+                if (approachConfig.approachMode == ApproachMode.NET_CAPTURE) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Net Tilt:", fontSize = 11.sp)
+                        listOf(Pair(45, "45° Angled"), Pair(90, "90° Vertical")).forEach { (deg, lbl) ->
+                            FilterChip(
+                                selected = approachConfig.netAngleDeg == deg,
+                                onClick = { onApproachConfigChange(approachConfig.copy(netAngleDeg = deg)) },
+                                label = { Text(lbl, fontSize = 10.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                        }
+                    }
+                }
 
                 Text(
                     "S2 Search Alt: ${approachConfig.handoffAltM} m  •  Glide Slope: ${fmt(approachConfig.glideSlopeDeg, 0)}°",
@@ -2820,6 +2839,7 @@ private fun VisionStage2Tab(
                                 handoff_alt_m = approachConfig.handoffAltM,
                                 approach_mode = approachConfig.approachMode.name,
                                 capture_alt_m = approachConfig.captureAltM,
+                                net_angle_deg = approachConfig.netAngleDeg,
                                 glide_slope_deg = approachConfig.glideSlopeDeg,
                                 approach_speed_ms = approachConfig.approachSpeedMs,
                                 motor_cut_dist_m = approachConfig.motorCutDistM,
@@ -3151,7 +3171,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.5")
+                            .header("User-Agent", "GS/0.9.6")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3280,7 +3300,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.5")
+                            .header("User-Agent", "GS/0.9.6")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
