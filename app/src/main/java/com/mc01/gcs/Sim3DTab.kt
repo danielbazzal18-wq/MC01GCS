@@ -74,6 +74,7 @@ private enum class SimDetectStage(val label: String) {
     STAGE2_FRONT("STAGE2_FRONT"),
     STAGE2_COAST("STAGE2_COAST"),
     GO_AROUND("GO_AROUND"),
+    S2_TIMEOUT_RTL("S2_TIMEOUT_RTL"),
     NET_CAPTURED("NET_CAPTURED")
 }
 
@@ -147,6 +148,9 @@ private data class SimFlightState(
     val stage2Active: Boolean = false,
     val s2HandoffReached: Boolean = false,
     val distToS2HandoffM: Float = -1f,
+    val s2LoiterCenter: Vec3? = null,
+    val s2LoiterActive: Boolean = false,
+    val s2LoiterElapsedSec: Float = 0f,
     val detectStage: SimDetectStage = SimDetectStage.STAGE1_NAV,
     val downS2Paused: Boolean = true,
     val frontSeesTarget: Boolean = false,
@@ -359,7 +363,9 @@ internal fun Sim3DTab(
         val nextIdx = if (s2Idx + 1 < wps.size) s2Idx + 1 else 0
         val nextWp = wps[nextIdx]
         val legTrack = atan2(nextWp.pos.x - s2Wp.pos.x, nextWp.pos.z - s2Wp.pos.z)
-        val spawnPos = Vec3(s2Wp.pos.x, s2Wp.groundY + approachConfig.handoffAltM.toFloat(), s2Wp.pos.z)
+        val loiterAlt = approachConfig.handoffAltM.toFloat()
+        val loiterCenter = Vec3(s2Wp.pos.x, s2Wp.groundY + loiterAlt, s2Wp.pos.z)
+        val spawnPos = Vec3(s2Wp.pos.x, s2Wp.groundY + loiterAlt, s2Wp.pos.z)
         val distNext = hypot((nextWp.pos.x - spawnPos.x).toDouble(), (nextWp.pos.z - spawnPos.z).toDouble()).toFloat()
         flight = flight.copy(
             pos = spawnPos,
@@ -367,11 +373,14 @@ internal fun Sim3DTab(
             trackRad = legTrack,
             pitchRad = 0f,
             rollRad = 0f,
-            targetWpIdx = nextIdx,
+            targetWpIdx = s2Idx,
             distToTargetM = distNext,
             stage2Active = true,
             s2HandoffReached = true,
             distToS2HandoffM = 0f,
+            s2LoiterCenter = loiterCenter,
+            s2LoiterActive = true,
+            s2LoiterElapsedSec = 0f,
             detectStage = SimDetectStage.DUAL_SCAN,
             downS2Paused = (simS2CamMode == SimS2CamMode.FRONT),
             frontConsecHits = 0,
@@ -511,12 +520,25 @@ internal fun Sim3DTab(
             } ?: -1f
             val handoffCaptureM = if (latestFrame.isMultirotor) 18f else 30f
             var nextS2HandoffReached = cur.s2HandoffReached
+            var nextLoiterCenter = cur.s2LoiterCenter
+            var nextLoiterActive = cur.s2LoiterActive
+            var nextLoiterElapsed = cur.s2LoiterElapsedSec
+
             if (!nextS2HandoffReached && s2Wps.isNotEmpty() && distToS2Handoff in 0f..handoffCaptureM) {
-                nextS2HandoffReached = true
-                val hitSeq = s2Wps.minByOrNull { s2 ->
+                val hitWp = s2Wps.minByOrNull { s2 ->
                     hypot((s2.pos.x - cur.pos.x).toDouble(), (s2.pos.z - cur.pos.z).toDouble())
-                }?.seq ?: 0
-                onStatus("S2 Handoff reached (WP$hitSeq) — Dual-cam S2 scan ACTIVE!")
+                }
+                nextS2HandoffReached = true
+                if (hitWp != null) {
+                    nextLoiterCenter = Vec3(hitWp.pos.x, hitWp.groundY + handoffAltF, hitWp.pos.z)
+                }
+                nextLoiterActive = true
+                nextLoiterElapsed = 0f
+                onStatus("S2 Handoff reached (WP${hitWp?.seq ?: 0}) — Loitering & scanning on both cameras!")
+            }
+            if (nextS2HandoffReached && nextLoiterCenter == null) {
+                val fallbackWp = s2Wps.firstOrNull() ?: wps.last()
+                nextLoiterCenter = Vec3(fallbackWp.pos.x, fallbackWp.groundY + handoffAltF, fallbackWp.pos.z)
             }
 
             var frontSees = false
@@ -597,6 +619,12 @@ internal fun Sim3DTab(
                 isPlaying = false
                 break
             }
+            if (cur.detectStage == SimDetectStage.S2_TIMEOUT_RTL) {
+                // Returning home to WP0 after S2 search timeout
+                nextStage = SimDetectStage.S2_TIMEOUT_RTL
+                nextLoiterActive = false
+                nextDownPaused = true
+            }
 
             val allowFrontLockNow = frontSees && (
                 appCfg.approachMode != ApproachMode.NET_CAPTURE ||
@@ -604,7 +632,11 @@ internal fun Sim3DTab(
                     (onOpenNetSide && hdgAlignedWithNet)
                 )
 
-            if (!nextS2HandoffReached) {
+            if (cur.detectStage == SimDetectStage.S2_TIMEOUT_RTL) {
+                nextStage = SimDetectStage.S2_TIMEOUT_RTL
+                nextLoiterActive = false
+                nextDownPaused = true
+            } else if (!nextS2HandoffReached) {
                 // Stage 1 Cruise: both cameras keep S2 scanning OFF until after S2 Handoff!
                 nextStage = SimDetectStage.STAGE1_NAV
                 nextDownPaused = true
@@ -622,6 +654,8 @@ internal fun Sim3DTab(
                 nextDownHits = 0
             } else if (!vTgt.enabled) {
                 nextStage = SimDetectStage.DUAL_SCAN
+                nextLoiterActive = true
+                nextLoiterElapsed += dt
                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                 nextFrontHits = 0
                 nextDownHits = 0
@@ -629,6 +663,12 @@ internal fun Sim3DTab(
                 nextReappOut = null
                 nextReappPhase = "IDLE"
                 nextMotorCut = false
+                if (appCfg.searchTimeoutSec > 0 && nextLoiterElapsed >= appCfg.searchTimeoutSec.toFloat()) {
+                    nextStage = SimDetectStage.S2_TIMEOUT_RTL
+                    nextLoiterActive = false
+                    nextDownPaused = true
+                    onStatus("S2 Search Timeout (${appCfg.searchTimeoutSec}s) — Returning Home (WP0)")
+                }
             } else if (cur.detectStage == SimDetectStage.GO_AROUND) {
                 nextMotorCut = false
                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
@@ -657,12 +697,14 @@ internal fun Sim3DTab(
                         nextReappOut = iPt
                         nextReappPhase = "BASE"
                         nextStage = SimDetectStage.DOWN_REAPPROACH
+                        nextLoiterActive = false
                         nextDownPaused = true
                         nextFrontHits = 0
                         nextMotorCut = false
                         onStatus("Too high (${aglM.roundToInt()}m @ ${distToVTgt.roundToInt()}m) — aligning onto ${appCfg.netAngleDeg}° net final")
                     } else {
                         nextStage = SimDetectStage.STAGE2_FRONT
+                        nextLoiterActive = false
                         nextDownPaused = true
                         nextReappBase = null
                         nextReappOut = null
@@ -731,16 +773,25 @@ internal fun Sim3DTab(
                                 nextReappOut = iPt
                                 nextReappPhase = if (latestFrame.isMultirotor) "INBOUND" else "BASE"
                                 nextStage = SimDetectStage.DOWN_REAPPROACH
+                                nextLoiterActive = false
                                 nextDownPaused = true
                                 nextDownHits = 0
                             }
                         } else {
                             nextDownHits = 0
                             nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            nextLoiterActive = true
+                            nextLoiterElapsed += dt
+                            if (appCfg.searchTimeoutSec > 0 && nextLoiterElapsed >= appCfg.searchTimeoutSec.toFloat()) {
+                                nextStage = SimDetectStage.S2_TIMEOUT_RTL
+                                nextLoiterActive = false
+                                nextDownPaused = true
+                                onStatus("S2 Search Timeout (${appCfg.searchTimeoutSec}s) — Returning Home (WP0)")
+                            }
                         }
                     }
 
-                    SimDetectStage.STAGE1_NAV, SimDetectStage.GO_AROUND, SimDetectStage.NET_CAPTURED -> Unit
+                    SimDetectStage.STAGE1_NAV, SimDetectStage.GO_AROUND, SimDetectStage.S2_TIMEOUT_RTL, SimDetectStage.NET_CAPTURED -> Unit
                 }
             }
 
@@ -785,7 +836,32 @@ internal fun Sim3DTab(
                     cur.pos + Vec3(sin(cur.headingRad) * 120f, 0f, cos(cur.headingRad) * 120f)
                 }
 
-                SimDetectStage.STAGE1_NAV, SimDetectStage.DUAL_SCAN, SimDetectStage.NET_CAPTURED -> wpTarget.pos
+                SimDetectStage.DUAL_SCAN -> {
+                    // Hold & LOITER smoothly above the S2 Handoff waypoint while sweeping both cameras!
+                    val lc = nextLoiterCenter
+                    if (lc != null) {
+                        val loiterR = if (latestFrame.isMultirotor) {
+                            min(22f, appCfg.loiterRadiusM.toFloat())
+                        } else {
+                            appCfg.loiterRadiusM.toFloat().coerceIn(35f, 150f)
+                        }
+                        val rx = cur.pos.x - lc.x
+                        val rz = cur.pos.z - lc.z
+                        val radialAng = atan2(rx, rz)
+                        val carrotAng = radialAng + Math.toRadians(32.0).toFloat()
+                        Vec3(
+                            lc.x + sin(carrotAng) * loiterR,
+                            lc.y,
+                            lc.z + cos(carrotAng) * loiterR
+                        )
+                    } else {
+                        wpTarget.pos
+                    }
+                }
+
+                SimDetectStage.S2_TIMEOUT_RTL -> wps.first().pos
+
+                SimDetectStage.STAGE1_NAV, SimDetectStage.NET_CAPTURED -> wpTarget.pos
             }
 
             val dx = steerTargetPos.x - cur.pos.x
@@ -909,19 +985,37 @@ internal fun Sim3DTab(
             var nextTargetIdx = targetIdx
             val newDistWp = hypot((wpTarget.pos.x - nextX).toDouble(), (wpTarget.pos.z - nextZ).toDouble()).toFloat()
             val captureRadius = if (latestFrame.isMultirotor) 14f else 24f
-            if ((nextStage == SimDetectStage.STAGE1_NAV || nextStage == SimDetectStage.DUAL_SCAN) && newDistWp < captureRadius) {
-                if (wpTarget.action == "STAGE2_HANDOFF" && !nextS2HandoffReached) {
+            if (nextStage == SimDetectStage.STAGE1_NAV && newDistWp < captureRadius) {
+                if (wpTarget.action == "STAGE2_HANDOFF") {
+                    // Reached S2 Handoff -> HOLD & LOITER above S2 scanning both cameras (do NOT return home!)
                     nextS2HandoffReached = true
+                    nextLoiterCenter = Vec3(wpTarget.pos.x, wpTarget.groundY + handoffAltF, wpTarget.pos.z)
+                    nextLoiterActive = true
+                    nextLoiterElapsed = 0f
                     nextStage = SimDetectStage.DUAL_SCAN
                     nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
-                    onStatus("S2 Handoff reached (WP${wpTarget.seq}) — Dual-cam S2 scan ACTIVE!")
-                }
-                if (targetIdx + 1 < wps.size) {
+                    onStatus("S2 Handoff reached (WP${wpTarget.seq}) — Loitering & waiting for detection!")
+                } else if (targetIdx + 1 < wps.size) {
                     nextTargetIdx = targetIdx + 1
                 } else if (latestLoop) {
                     nextTargetIdx = 0
                 } else {
                     isPlaying = false
+                }
+            } else if (nextStage == SimDetectStage.S2_TIMEOUT_RTL) {
+                val homeDist = hypot((wps.first().pos.x - nextX).toDouble(), (wps.first().pos.z - nextZ).toDouble()).toFloat()
+                if (homeDist < captureRadius) {
+                    if (latestLoop) {
+                        nextTargetIdx = if (wps.size > 1) 1 else 0
+                        nextS2HandoffReached = false
+                        nextLoiterActive = false
+                        nextLoiterElapsed = 0f
+                        nextStage = SimDetectStage.STAGE1_NAV
+                        onStatus("Returned Home (WP0) — looping mission")
+                    } else {
+                        isPlaying = false
+                        onStatus("Returned Home (WP0) after S2 search timeout")
+                    }
                 }
             }
 
@@ -1035,6 +1129,9 @@ internal fun Sim3DTab(
                 stage2Active = s2Active,
                 s2HandoffReached = nextS2HandoffReached,
                 distToS2HandoffM = distToS2Handoff,
+                s2LoiterCenter = nextLoiterCenter,
+                s2LoiterActive = nextLoiterActive,
+                s2LoiterElapsedSec = nextLoiterElapsed,
                 detectStage = nextStage,
                 downS2Paused = nextDownPaused,
                 frontSeesTarget = frontSees,
@@ -1312,16 +1409,26 @@ internal fun Sim3DTab(
                             SimDetectStage.STAGE1_NAV -> Color(0xD4102840)
                             SimDetectStage.NET_CAPTURED -> Color(0xEB2E7D32)
                             SimDetectStage.GO_AROUND -> Color(0xEBAD1457)
+                            SimDetectStage.S2_TIMEOUT_RTL -> Color(0xEB455A64)
                             SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) Color(0xEBC62828) else Color(0xE6BF360C)
                             SimDetectStage.DOWN_REAPPROACH -> Color(0xE67B1FA2)
                             SimDetectStage.STAGE2_COAST -> Color(0xE6E65100)
-                            SimDetectStage.DUAL_SCAN -> Color(0xD40A3338)
+                            SimDetectStage.DUAL_SCAN -> Color(0xD4004D40)
                         }
                         val titleLine = when (flight.detectStage) {
                             SimDetectStage.STAGE1_NAV -> {
                                 val distTxt = if (flight.distToS2HandoffM >= 0f) "${flight.distToS2HandoffM.roundToInt()}m to S2" else "No S2 WP"
                                 "STAGE1_NAV • $distTxt"
                             }
+                            SimDetectStage.DUAL_SCAN -> {
+                                val timerTxt = if (approachConfig.searchTimeoutSec > 0) {
+                                    "${flight.s2LoiterElapsedSec.roundToInt()}/${approachConfig.searchTimeoutSec}s"
+                                } else {
+                                    "${flight.s2LoiterElapsedSec.roundToInt()}s"
+                                }
+                                "S2 LOITER & SCAN • $timerTxt"
+                            }
+                            SimDetectStage.S2_TIMEOUT_RTL -> "S2 TIMEOUT • RETURNING HOME"
                             SimDetectStage.DOWN_REAPPROACH -> "DOWN_REAPPROACH [${flight.reapproachPhase}] • ${flight.distToVirtualTargetM.roundToInt()}m"
                             SimDetectStage.NET_CAPTURED -> "NET_CAPTURED @ ${fmt(flight.captureAglM.toDouble(), 1)}m"
                             else -> {
@@ -1349,6 +1456,10 @@ internal fun Sim3DTab(
                                 val subLine = when {
                                     flight.detectStage == SimDetectStage.STAGE1_NAV ->
                                         "Front & Down S2: STANDBY (Starts after S2 Handoff)"
+                                    flight.detectStage == SimDetectStage.DUAL_SCAN ->
+                                        "Orbiting S2 (R=${approachConfig.loiterRadiusM}m @ ${approachConfig.handoffAltM}m) • Waiting for target"
+                                    flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL ->
+                                        "No target spotted in ${approachConfig.searchTimeoutSec}s • Flying to WP0"
                                     flight.detectStage == SimDetectStage.NET_CAPTURED ->
                                         "Net Recovery Complete • Motor Cut 0% THR"
                                     flight.motorCutActive ->
@@ -1602,6 +1713,7 @@ internal fun Sim3DTab(
                                             SimDetectStage.STAGE2_FRONT -> Color(0xFFFF7043)
                                             SimDetectStage.DOWN_REAPPROACH -> Color(0xFFCE93D8)
                                             SimDetectStage.STAGE2_COAST -> Color(0xFFFFB74D)
+                                            SimDetectStage.S2_TIMEOUT_RTL -> Color(0xFFB0BEC5)
                                             SimDetectStage.DUAL_SCAN -> Color(0xFF80DEEA)
                                         }
                                         Text(flight.detectStage.label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = stColor)
@@ -1642,7 +1754,8 @@ internal fun Sim3DTab(
                                         }
                                         SimDetectStage.DOWN_REAPPROACH -> "TEARDROP RE-APPROACH (${flight.reapproachPhase} @ ${approachConfig.handoffAltM}m)"
                                         SimDetectStage.STAGE2_COAST -> "GRACE COAST (Hold Heading 1.5s)"
-                                        SimDetectStage.DUAL_SCAN -> "DUAL-CAM SCANNING (Past S2 Handoff)"
+                                        SimDetectStage.S2_TIMEOUT_RTL -> "TIMEOUT RTL: Returning Home to WP0"
+                                        SimDetectStage.DUAL_SCAN -> "LOITERING ABOVE S2 (R=${approachConfig.loiterRadiusM}m • ${flight.s2LoiterElapsedSec.roundToInt()}s)"
                                     }
                                     Text(steerText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE1F5FE))
                                 }
@@ -1787,7 +1900,9 @@ internal fun Sim3DTab(
                                                 glide_slope_deg = approachConfig.glideSlopeDeg,
                                                 approach_speed_ms = approachConfig.approachSpeedMs,
                                                 motor_cut_dist_m = approachConfig.motorCutDistM,
-                                                min_go_around_alt_m = approachConfig.minGoAroundAltM
+                                                min_go_around_alt_m = approachConfig.minGoAroundAltM,
+                                                s2_loiter_radius_m = approachConfig.loiterRadiusM,
+                                                s2_search_timeout_s = approachConfig.searchTimeoutSec
                                             )
                                         )
                                         apiClient.updateVisionConfig(cfg) { ok, body ->
@@ -1852,6 +1967,28 @@ internal fun Sim3DTab(
                                     onValueChange = { onApproachConfigChange(approachConfig.copy(motorCutDistM = it.roundToInt())) },
                                     valueRange = 0f..35f,
                                     modifier = Modifier.height(26.dp)
+                                )
+                            }
+
+                            Text(
+                                "S2 Loiter R: ${approachConfig.loiterRadiusM}m  •  Wait: ${if (approachConfig.searchTimeoutSec == 0) "∞ (Hold)" else "${approachConfig.searchTimeoutSec}s → RTL"}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Slider(
+                                    value = approachConfig.loiterRadiusM.toFloat(),
+                                    onValueChange = { onApproachConfigChange(approachConfig.copy(loiterRadiusM = it.roundToInt())) },
+                                    valueRange = 35f..140f,
+                                    modifier = Modifier.weight(1f).height(26.dp)
+                                )
+                                Slider(
+                                    value = approachConfig.searchTimeoutSec.toFloat(),
+                                    onValueChange = {
+                                        val snapped = (it / 15f).roundToInt() * 15
+                                        onApproachConfigChange(approachConfig.copy(searchTimeoutSec = snapped))
+                                    },
+                                    valueRange = 0f..180f,
+                                    modifier = Modifier.weight(1f).height(26.dp)
                                 )
                             }
 
@@ -2756,6 +2893,21 @@ private fun DrawScope.drawSim3DScene(
                 Vec3(wp.pos.x + cos(a) * 30f, wpGroundY + 1.8f, wp.pos.z + sin(a) * 30f)
             }
             drawPoly3D(gateRing, gateColor.copy(alpha = 0.16f), gateColor.copy(alpha = 0.85f), strokeW = 2.0f)
+
+            // Draw 3D airborne Loiter Search Orbit Ring at handoffAltM AGL above S2 waypoint
+            val orbitR = if (frameType.isMultirotor) min(22f, approachConfig.loiterRadiusM.toFloat()) else approachConfig.loiterRadiusM.toFloat()
+            val orbitAirY = wpGroundY + approachConfig.handoffAltM.toFloat()
+            val orbitColor = if (flight.s2LoiterActive) Color(0xEE00E676) else Color(0x6680DEEA)
+            val segs = 28
+            for (k in 0 until segs) {
+                val a0 = k * (2f * PI.toFloat() / segs)
+                val a1 = (k + 1) * (2f * PI.toFloat() / segs)
+                val pA = project(Vec3(wp.pos.x + cos(a0) * orbitR, orbitAirY, wp.pos.z + sin(a0) * orbitR))
+                val pB = project(Vec3(wp.pos.x + cos(a1) * orbitR, orbitAirY, wp.pos.z + sin(a1) * orbitR))
+                if (pA != null && pB != null) {
+                    drawLine(orbitColor, Offset(pA.x, pA.y), Offset(pB.x, pB.y), strokeWidth = if (flight.s2LoiterActive) 2.4f else 1.4f)
+                }
+            }
         }
         if (groundP != null && airP != null) {
             drawLine(pillarColor.copy(alpha = 0.7f), Offset(groundP.x, groundP.y), Offset(airP.x, airP.y), strokeWidth = 2.6f)

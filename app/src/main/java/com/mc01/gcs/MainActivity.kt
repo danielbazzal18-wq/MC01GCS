@@ -105,6 +105,8 @@ private const val KEY_GLIDE_SLOPE_DEG = "glide_slope_deg"
 private const val KEY_APPROACH_SPEED_MS = "approach_speed_ms"
 private const val KEY_MOTOR_CUT_DIST_M = "motor_cut_dist_m"
 private const val KEY_MIN_GO_AROUND_ALT_M = "min_go_around_alt_m"
+private const val KEY_S2_LOITER_RADIUS_M = "s2_loiter_radius_m"
+private const val KEY_S2_SEARCH_TIMEOUT_S = "s2_search_timeout_s"
 
 private enum class MapLayerMode(val label: String) {
     SATELLITE("SAT"),
@@ -182,7 +184,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.7 ($packageName)"
+            userAgentValue = "GS/0.9.8 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -274,7 +276,9 @@ private fun GroundStationApp(
                 glideSlopeDeg = prefs.getFloat(KEY_GLIDE_SLOPE_DEG, 10.0f).toDouble().coerceIn(5.0, 22.0),
                 approachSpeedMs = prefs.getFloat(KEY_APPROACH_SPEED_MS, 15.0f).toDouble().coerceIn(10.0, 26.0),
                 motorCutDistM = prefs.getInt(KEY_MOTOR_CUT_DIST_M, 12).coerceIn(0, 45),
-                minGoAroundAltM = prefs.getInt(KEY_MIN_GO_AROUND_ALT_M, 18).coerceIn(5, 60)
+                minGoAroundAltM = prefs.getInt(KEY_MIN_GO_AROUND_ALT_M, 18).coerceIn(5, 60),
+                loiterRadiusM = prefs.getInt(KEY_S2_LOITER_RADIUS_M, 65).coerceIn(35, 150),
+                searchTimeoutSec = prefs.getInt(KEY_S2_SEARCH_TIMEOUT_S, 0).coerceIn(0, 300)
             )
         )
     }
@@ -330,6 +334,8 @@ private fun GroundStationApp(
             .putFloat(KEY_APPROACH_SPEED_MS, next.approachSpeedMs.toFloat())
             .putInt(KEY_MOTOR_CUT_DIST_M, next.motorCutDistM)
             .putInt(KEY_MIN_GO_AROUND_ALT_M, next.minGoAroundAltM)
+            .putInt(KEY_S2_LOITER_RADIUS_M, next.loiterRadiusM)
+            .putInt(KEY_S2_SEARCH_TIMEOUT_S, next.searchTimeoutSec)
             .apply()
     }
 
@@ -2816,6 +2822,28 @@ private fun VisionStage2Tab(
                     )
                 }
 
+                Text(
+                    "S2 Loiter Radius: ${approachConfig.loiterRadiusM} m  •  Wait Timeout: ${if (approachConfig.searchTimeoutSec == 0) "Wait ∞" else "${approachConfig.searchTimeoutSec}s → RTL"}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Slider(
+                        value = approachConfig.loiterRadiusM.toFloat(),
+                        onValueChange = { onApproachConfigChange(approachConfig.copy(loiterRadiusM = it.roundToInt())) },
+                        valueRange = 35f..140f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    Slider(
+                        value = approachConfig.searchTimeoutSec.toFloat(),
+                        onValueChange = {
+                            val snapped = (it / 15f).roundToInt() * 15
+                            onApproachConfigChange(approachConfig.copy(searchTimeoutSec = snapped))
+                        },
+                        valueRange = 0f..180f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+
                 Button(
                     onClick = {
                         val classes = targetClassesText
@@ -2843,7 +2871,9 @@ private fun VisionStage2Tab(
                                 glide_slope_deg = approachConfig.glideSlopeDeg,
                                 approach_speed_ms = approachConfig.approachSpeedMs,
                                 motor_cut_dist_m = approachConfig.motorCutDistM,
-                                min_go_around_alt_m = approachConfig.minGoAroundAltM
+                                min_go_around_alt_m = approachConfig.minGoAroundAltM,
+                                s2_loiter_radius_m = approachConfig.loiterRadiusM,
+                                s2_search_timeout_s = approachConfig.searchTimeoutSec
                             )
                         )
                         apiClient.updateVisionConfig(cfg) { ok, body ->
@@ -3171,7 +3201,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.7")
+                            .header("User-Agent", "GS/0.9.8")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3300,7 +3330,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.7")
+                            .header("User-Agent", "GS/0.9.8")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

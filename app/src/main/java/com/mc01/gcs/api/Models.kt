@@ -209,7 +209,9 @@ data class ApproachConfig(
     val glideSlopeDeg: Double = 10.0,
     val approachSpeedMs: Double = 15.0,
     val motorCutDistM: Int = 12,
-    val minGoAroundAltM: Int = 18
+    val minGoAroundAltM: Int = 18,
+    val loiterRadiusM: Int = 65,
+    val searchTimeoutSec: Int = 0
 )
 
 data class Stage2Config(
@@ -227,5 +229,7 @@ data class Stage2Config(
     val glide_slope_deg: Double = 10.0,
     val approach_speed_ms: Double = 15.0,
     val motor_cut_dist_m: Int = 12,
-    val min_go_around_alt_m: Int = 18
+    val min_go_around_alt_m: Int = 18,
+    val s2_loiter_radius_m: Int = 65,
+    val s2_search_timeout_s: Int = 0
 )
