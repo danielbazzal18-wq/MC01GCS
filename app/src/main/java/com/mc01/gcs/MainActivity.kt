@@ -174,7 +174,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.2 ($packageName)"
+            userAgentValue = "GS/0.9.3 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -2330,6 +2330,8 @@ private fun VisionStage2Tab(
     var confThreshold by remember { mutableFloatStateOf(0.45f) }
     var iouThreshold by remember { mutableFloatStateOf(0.50f) }
     var handoffRadius by remember { mutableStateOf("150") }
+    var reapproachOffsetText by remember { mutableStateOf("130") }
+    var s2CamMode by remember { mutableStateOf("DUAL") }
     var targetClassesText by remember { mutableStateOf("0, 2") }
     var lostTargetAction by remember { mutableStateOf("RESUME_STAGE1") }
 
@@ -2604,7 +2606,21 @@ private fun VisionStage2Tab(
                     )
                 }
 
-                Text("Stage 2 Params (Front Cam)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("Stage 2 Params (Dual-Cam Detection)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("S2 Cam:", fontSize = 11.sp)
+                    listOf("DUAL", "FRONT", "DOWN").forEach { mode ->
+                        FilterChip(
+                            selected = s2CamMode == mode,
+                            onClick = { s2CamMode = mode },
+                            label = { Text(mode, fontSize = 10.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
                 Text("Conf Threshold: ${fmt(confThreshold.toDouble(), 2)}", style = MaterialTheme.typography.bodySmall)
                 Slider(value = confThreshold, onValueChange = { confThreshold = it }, valueRange = 0.1f..0.95f)
 
@@ -2616,6 +2632,14 @@ private fun VisionStage2Tab(
                         value = handoffRadius,
                         onValueChange = { handoffRadius = it.filter(Char::isDigit) },
                         label = { Text("Handoff (m)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = reapproachOffsetText,
+                        onValueChange = { reapproachOffsetText = it.filter(Char::isDigit) },
+                        label = { Text("Re-Appr (m)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f)
@@ -2656,7 +2680,9 @@ private fun VisionStage2Tab(
                                 iou_threshold = iouThreshold.toDouble(),
                                 target_classes = classes,
                                 handoff_radius_m = handoffRadius.toIntOrNull() ?: 150,
-                                lost_target_action = lostTargetAction
+                                lost_target_action = lostTargetAction,
+                                cam_mode = s2CamMode,
+                                reapproach_offset_m = (reapproachOffsetText.toIntOrNull() ?: 130).coerceIn(60, 260)
                             )
                         )
                         apiClient.updateVisionConfig(cfg) { ok, body ->
@@ -2984,7 +3010,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.2")
+                            .header("User-Agent", "GS/0.9.3")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3113,7 +3139,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.2")
+                            .header("User-Agent", "GS/0.9.3")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

@@ -195,5 +195,7 @@ data class Stage2Config(
     val iou_threshold: Double = 0.50,
     val target_classes: List<Int> = listOf(0),
     val handoff_radius_m: Int = 150,
-    val lost_target_action: String = "RESUME_STAGE1"
+    val lost_target_action: String = "RESUME_STAGE1",
+    val cam_mode: String = "DUAL",
+    val reapproach_offset_m: Int = 130
 )
