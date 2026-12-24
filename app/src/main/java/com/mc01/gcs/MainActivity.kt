@@ -193,7 +193,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.10 ($packageName)"
+            userAgentValue = "GS/0.9.11 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -307,6 +307,8 @@ private fun GroundStationApp(
             )
         )
     }
+    var cadLabState by remember { mutableStateOf(CadLabState()) }
+    var testedAirframe by remember { mutableStateOf<TestedAirframeProfile?>(null) }
 
     var apiClient by remember { mutableStateOf(initialClient) }
     var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
@@ -715,6 +717,11 @@ private fun GroundStationApp(
                         onPushWeatherToComputer = ::pushWeatherToComputer,
                         approachConfig = approachConfig,
                         onApproachConfigChange = ::updateApproachConfig,
+                        testedAirframe = testedAirframe,
+                        onClearTestedAirframe = {
+                            testedAirframe = null
+                            postStatus("Reverted 3D Sim to generic ${frameType.displayName} model")
+                        },
                         onLoadDemoWaypoints = {
                             val c = lastMapCenter
                             val s2Alt = approachConfig.handoffAltM
@@ -737,6 +744,21 @@ private fun GroundStationApp(
                         approachConfig = approachConfig,
                         airframeSpec = airframeSpec,
                         onAirframeSpecChange = ::updateAirframeSpec,
+                        cadLabState = cadLabState,
+                        onCadLabStateChange = { cadLabState = it },
+                        deployedAirframe = testedAirframe,
+                        onDeployToSim3D = { profile ->
+                            testedAirframe = profile
+                            val curAppr = approachConfig.approachSpeedMs
+                            val minSafeAppr = profile.safeApproachMs.coerceIn(10.0, 24.0)
+                            if (curAppr < minSafeAppr) {
+                                updateApproachConfig(approachConfig.copy(approachSpeedMs = minSafeAppr))
+                                postStatus("Deployed ${profile.sourceLabel} to 3D Sim (Net speed raised to ${fmt(minSafeAppr, 1)} m/s above stall)")
+                            } else {
+                                postStatus("Deployed ${profile.sourceLabel} to 3D Sim (Vstall ${fmt(profile.stallSpeedMs, 1)} m/s, Max ${fmt(profile.maxSafeG, 1)}G)")
+                            }
+                            selectedTab = GcsTab.SIM3D
+                        },
                         onApplyApproachSpeed = { spd ->
                             updateApproachConfig(approachConfig.copy(approachSpeedMs = spd))
                         },
@@ -3256,7 +3278,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.10")
+                            .header("User-Agent", "GS/0.9.11")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3385,7 +3407,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.10")
+                            .header("User-Agent", "GS/0.9.11")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

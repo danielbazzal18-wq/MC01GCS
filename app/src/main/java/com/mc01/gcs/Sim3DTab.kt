@@ -166,6 +166,13 @@ private data class SimFlightState(
     val motorCutActive: Boolean = false,
     val captureAglM: Float = 0f,
     val orbitAngleRad: Float = 0f,
+    val liveLoadG: Float = 1.0f,
+    val peakLoadG: Float = 1.0f,
+    val liveStructuralSf: Float = 9.9f,
+    val livePowerW: Float = 0f,
+    val isStallWarning: Boolean = false,
+    val isOverGWarning: Boolean = false,
+    val netImpactVerdict: String = "",
     val ch2Pwm: Int = 1500,
     val ch3Pwm: Int = 1500,
     val ch4Pwm: Int = 1500,
@@ -174,6 +181,14 @@ private data class SimFlightState(
 )
 
 private data class ProjectedPoint(val x: Float, val y: Float, val depth: Float)
+
+private data class SimCadTri(
+    val p0: Offset,
+    val p1: Offset,
+    val p2: Offset,
+    val depth: Float,
+    val fill: Color
+)
 
 private data class SortedQuad(
     val ix: Int,
@@ -207,13 +222,21 @@ internal fun Sim3DTab(
     onPushWeatherToComputer: () -> Unit,
     approachConfig: ApproachConfig,
     onApproachConfigChange: (ApproachConfig) -> Unit,
+    testedAirframe: TestedAirframeProfile?,
+    onClearTestedAirframe: () -> Unit,
     onLoadDemoWaypoints: () -> Unit,
     onStatus: (String) -> Unit
 ) {
     var camMode by remember { mutableStateOf(SimCamMode.CHASE) }
     var isPlaying by remember { mutableStateOf(false) }
     var loopRoute by remember { mutableStateOf(true) }
-    var airspeedMs by remember(frameType) { mutableFloatStateOf(frameType.baseCruiseMs.toFloat()) }
+    var airspeedMs by remember(frameType, testedAirframe?.sourceLabel) {
+        mutableFloatStateOf(
+            testedAirframe?.recommendedCruiseMs?.toFloat()?.coerceIn(10f, 34f)
+                ?: frameType.baseCruiseMs.toFloat()
+        )
+    }
+    var useTestedCadModel by remember(testedAirframe != null) { mutableStateOf(testedAirframe != null) }
     var simSpeed by remember { mutableFloatStateOf(1f) }
     var invertPitch by remember { mutableStateOf(false) }
     var invertRoll by remember { mutableStateOf(false) }
@@ -465,6 +488,7 @@ internal fun Sim3DTab(
     val latestReappOffset by rememberUpdatedState(reapproachOffsetM)
     val latestVirtualTarget by rememberUpdatedState(virtualTarget)
     val latestApproach by rememberUpdatedState(approachConfig)
+    val latestTested by rememberUpdatedState(testedAirframe)
     val latestLiveServo by rememberUpdatedState(liveServoEnabled && propRemovedConfirmed && !telemetry.fc.armed)
 
     LaunchedEffect(isPlaying) {
@@ -884,13 +908,14 @@ internal fun Sim3DTab(
             } else {
                 latestAirspeed
             }
+            val testedAf = latestTested
             val effAirspeed = if (latestAutoAdjust) {
                 (baseTargetSpd + latestWeatherAdj.gust_margin_ms.toFloat() * if (nextStage == SimDetectStage.STAGE2_FRONT) 0.5f else 1.0f).coerceIn(
                     if (latestFrame.isMultirotor) 6f else 10f,
-                    if (latestFrame.isMultirotor) 22f else 32f
+                    if (latestFrame.isMultirotor) 22f else 36f
                 )
             } else {
-                baseTargetSpd
+                baseTargetSpd.coerceIn(6f, 36f)
             }
 
             val legWind = computeLegWindComponents(desiredTrackDeg, wxState, effAirspeed.toDouble())
@@ -910,8 +935,14 @@ internal fun Sim3DTab(
                 else -> 0.06f
             }
             val dampingFactor = if (latestAutoAdjust) 0.42f else 1.0f
-            val turbRoll = (sin((simT * 5.3f).toDouble()) * 0.6 + sin((simT * 9.1f).toDouble()) * 0.4).toFloat() * 0.14f * turbIntensity * dampingFactor
-            val turbPitch = (sin((simT * 4.1f + 1.3f).toDouble()) * 0.65 + cos((simT * 7.7f).toDouble()) * 0.35).toFloat() * 0.08f * turbIntensity * dampingFactor
+            // Scale gust bumpiness realistically by tested airframe wing loading (heavier wing loading cuts through turbulence cleaner)
+            val wlGustFactor = if (testedAf != null) {
+                (45.0 / testedAf.wingLoadingGDm2.coerceAtLeast(12.0)).pow(0.45).toFloat().coerceIn(0.42f, 1.55f)
+            } else {
+                1.0f
+            }
+            val turbRoll = (sin((simT * 5.3f).toDouble()) * 0.6 + sin((simT * 9.1f).toDouble()) * 0.4).toFloat() * 0.14f * turbIntensity * dampingFactor * wlGustFactor
+            val turbPitch = (sin((simT * 4.1f + 1.3f).toDouble()) * 0.65 + cos((simT * 7.7f).toDouble()) * 0.35).toFloat() * 0.08f * turbIntensity * dampingFactor * wlGustFactor
 
             val newRoll: Float
             val newPitch: Float
@@ -967,8 +998,46 @@ internal fun Sim3DTab(
                 val airVz = effAirspeed * cos(newPitch) * cos(newHeading)
                 vx = airVx + windVx
                 vz = airVz + windVz
-                vy = effAirspeed * sin(newPitch)
+                // Apply realistic stall sink if airspeed falls below bank-adjusted Vstall, and realistic L/D glide sink when motor is cut
+                val bankNz = (1.0 / cos(newRoll.toDouble()).coerceAtLeast(0.25)).coerceIn(1.0, 4.5)
+                val stallThresh = if (testedAf != null) testedAf.stallSpeedMs * sqrt(bankNz) else 0.0
+                val stallSinkMs = if (testedAf != null && effAirspeed.toDouble() < stallThresh) {
+                    -((stallThresh - effAirspeed.toDouble()) * 0.85).toFloat().coerceAtMost(5.5f)
+                } else {
+                    0f
+                }
+                val motorCutGlideCap = if (testedAf != null && nextMotorCut) {
+                    -(effAirspeed / testedAf.ldRatio.toFloat().coerceIn(3.5f, 18.0f))
+                } else {
+                    Float.POSITIVE_INFINITY
+                }
+                vy = min(effAirspeed * sin(newPitch) + stallSinkMs, motorCutGlideCap)
             }
+
+            // Compute live Flight-Test Structural & Aero Telemetry for the tested airframe
+            val bankLoadG = if (latestFrame.isMultirotor) 1.0f else (1.0 / cos(newRoll.toDouble()).coerceAtLeast(0.20)).toFloat().coerceIn(1.0f, 6.0f)
+            val pitchRateG = ((newPitch - cur.pitchRad) / dt.coerceAtLeast(0.01f)) * (effAirspeed / 9.81f) * 0.35f
+            val liveLoadG = (bankLoadG + pitchRateG).coerceIn(0.4f, 9.5f)
+            val peakLoadG = max(cur.peakLoadG, liveLoadG)
+            val liveSf = if (testedAf != null) {
+                (testedAf.maxSafeG / liveLoadG.toDouble().coerceAtLeast(0.5)).toFloat().coerceIn(0.1f, 25f)
+            } else {
+                9.9f
+            }
+            val stallSpeedBank = if (testedAf != null) testedAf.stallSpeedMs * sqrt(bankLoadG.toDouble()) else 0.0
+            val isStallWarn = !latestFrame.isMultirotor && testedAf != null && effAirspeed.toDouble() < stallSpeedBank * 1.06
+            val isOverGWarn = testedAf != null && liveSf < 1.0f
+            val livePowerW = if (nextMotorCut) {
+                0f
+            } else if (testedAf != null) {
+                val weightN = (testedAf.spec.weightGrams / 1000.0) * 9.81
+                val dragBaseN = (weightN * liveLoadG.toDouble()) / testedAf.ldRatio.coerceAtLeast(2.5)
+                val climbW = weightN * vy.toDouble().coerceAtLeast(0.0)
+                (((dragBaseN * effAirspeed.toDouble()) + climbW) / 0.62).toFloat().coerceAtLeast(8f)
+            } else {
+                0f
+            }
+            var nextNetImpactVerdict = cur.netImpactVerdict
 
             val nextX = cur.pos.x + vx * dt
             val nextZ = cur.pos.z + vz * dt
@@ -1042,7 +1111,20 @@ internal fun Sim3DTab(
                                 nextMotorCut = true
                                 nextCaptureAgl = hitAgl
                                 isPlaying = false
-                                onStatus("NET CAPTURED (${appCfg.netAngleDeg}°) @ ${fmt(hitAgl.toDouble(), 2)}m AGL (Target ${fmt(appCfg.captureAltM, 1)}m)")
+                                if (testedAf != null) {
+                                    val netStress = computeAirframeStress(
+                                        spec = testedAf.spec,
+                                        loadG = 1.0,
+                                        isNetImpact = true,
+                                        approachSpeedMs = actualGroundSpeed.toDouble(),
+                                        netStopDistM = testedAf.netStopDistM
+                                    )
+                                    nextNetImpactVerdict = "${netStress.statusLabel} SF ${fmt(netStress.safetyFactor, 2)} (${fmt(netStress.netImpactG, 1)}G • ${fmt(netStress.netImpactForceN, 0)}N)"
+                                    onStatus("NET CAPTURED @ ${fmt(hitAgl.toDouble(), 2)}m — Frame $nextNetImpactVerdict")
+                                } else {
+                                    nextNetImpactVerdict = ""
+                                    onStatus("NET CAPTURED (${appCfg.netAngleDeg}°) @ ${fmt(hitAgl.toDouble(), 2)}m AGL (Target ${fmt(appCfg.captureAltM, 1)}m)")
+                                }
                             } else {
                                 // Passed over the top of the net -> abort & align for another pass
                                 val (bPt, iPt) = buildAlignedReapproach()
@@ -1147,6 +1229,13 @@ internal fun Sim3DTab(
                 motorCutActive = nextMotorCut,
                 captureAglM = nextCaptureAgl,
                 orbitAngleRad = nextOrbitAngle,
+                liveLoadG = liveLoadG,
+                peakLoadG = peakLoadG,
+                liveStructuralSf = liveSf,
+                livePowerW = livePowerW,
+                isStallWarning = isStallWarn,
+                isOverGWarning = isOverGWarn,
+                netImpactVerdict = nextNetImpactVerdict,
                 ch2Pwm = ch2,
                 ch3Pwm = ch3,
                 ch4Pwm = ch4,
@@ -1280,6 +1369,7 @@ internal fun Sim3DTab(
                             virtualTarget = virtualTarget,
                             simS2CamMode = simS2CamMode,
                             approachConfig = approachConfig,
+                            testedAirframe = if (useTestedCadModel) testedAirframe else null,
                             weather = weather,
                             reliefScale = demReliefScale,
                             flight = flight,
@@ -1344,6 +1434,14 @@ internal fun Sim3DTab(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (testedAirframe != null) {
+                                    FilterChip(
+                                        selected = useTestedCadModel,
+                                        onClick = { useTestedCadModel = !useTestedCadModel },
+                                        label = { Text("CAD", fontSize = 10.sp) },
+                                        modifier = Modifier.height(24.dp)
+                                    )
+                                }
                                 FilterChip(
                                     selected = showCameraFov,
                                     onClick = { showCameraFov = !showCameraFov },
@@ -1398,6 +1496,25 @@ internal fun Sim3DTab(
                                     color = Color(0xFF80DEEA),
                                     fontSize = 10.sp
                                 )
+                                if (testedAirframe != null) {
+                                    val envColor = when {
+                                        flight.isStallWarning || flight.isOverGWarning -> Color(0xFFFF5252)
+                                        flight.liveStructuralSf < 1.5f -> Color(0xFFFFCA28)
+                                        else -> Color(0xFF69F0AE)
+                                    }
+                                    val alertTag = when {
+                                        flight.isStallWarning -> "STALL! "
+                                        flight.isOverGWarning -> "OVER-G! "
+                                        else -> ""
+                                    }
+                                    Text(
+                                        text = "${alertTag}LOAD ${fmt(flight.liveLoadG.toDouble(), 1)}G (SF ${fmt(flight.liveStructuralSf.toDouble(), 1)}) | " +
+                                            "VSTALL ${fmt(testedAirframe.stallSpeedMs, 1)} | ${flight.livePowerW.roundToInt()}W",
+                                        color = envColor,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }
@@ -1461,7 +1578,7 @@ internal fun Sim3DTab(
                                     flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL ->
                                         "No target spotted in ${approachConfig.searchTimeoutSec}s • Flying to WP0"
                                     flight.detectStage == SimDetectStage.NET_CAPTURED ->
-                                        "Net Recovery Complete • Motor Cut 0% THR"
+                                        if (flight.netImpactVerdict.isNotEmpty()) "Net Impact: ${flight.netImpactVerdict}" else "Net Recovery Complete • Motor Cut 0% THR"
                                     flight.motorCutActive ->
                                         "MOTOR CUT ACTIVE (0% THR) • Gliding to ${fmt(approachConfig.captureAltM, 1)}m Net"
                                     else ->
@@ -2009,6 +2126,44 @@ internal fun Sim3DTab(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
+                            if (testedAirframe != null) {
+                                Surface(
+                                    color = Color(0x660D2B3E),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = GlassCardBorder,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = "TESTED AIRFRAME ACTIVE",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 10.sp,
+                                                color = Color(0xFF69F0AE),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = onClearTestedAirframe,
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(22.dp)
+                                            ) {
+                                                Text("Revert", fontSize = 9.sp, color = Color(0xFFFFAB40))
+                                            }
+                                        }
+                                        Text(
+                                            text = "${testedAirframe.sourceLabel} • ${testedAirframe.spec.weightGrams}g (${testedAirframe.spec.wingspanMm}×${testedAirframe.spec.lengthMm}mm)",
+                                            fontSize = 10.sp,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "Vstall ${fmt(testedAirframe.stallSpeedMs, 1)} m/s • L/D ${fmt(testedAirframe.ldRatio, 1)} • Peak ${fmt(flight.peakLoadG.toDouble(), 1)}G / Max ${fmt(testedAirframe.maxSafeG, 1)}G",
+                                            fontSize = 10.sp,
+                                            color = Color(0xFF80DEEA)
+                                        )
+                                    }
+                                }
+                            }
+
                             Text("Real-Time Outputs (${frameType.displayName})", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             ServoBarRow("CH2 ${frameType.ch2Label}", flight.ch2Pwm, Color(0xFF4FC3F7))
                             ServoBarRow("CH3 ${frameType.ch3Label}", flight.ch3Pwm, Color(0xFF81C784))
@@ -2092,7 +2247,7 @@ internal fun Sim3DTab(
                                 Slider(
                                     value = airspeedMs,
                                     onValueChange = { airspeedMs = it },
-                                    valueRange = if (frameType.isMultirotor) 5f..22f else 12f..28f,
+                                    valueRange = if (frameType.isMultirotor) 5f..22f else 10f..34f,
                                     modifier = Modifier.weight(1f).height(28.dp)
                                 )
                                 listOf(0.5f, 1f, 2f).forEach { spd ->
@@ -2389,6 +2544,7 @@ private fun DrawScope.drawSim3DScene(
     virtualTarget: VirtualTargetState,
     simS2CamMode: SimS2CamMode,
     approachConfig: ApproachConfig,
+    testedAirframe: TestedAirframeProfile?,
     weather: FlightWeather,
     reliefScale: Float,
     flight: SimFlightState,
@@ -2987,6 +3143,60 @@ private fun DrawScope.drawSim3DScene(
         val wz = -x2 * syw + z2 * cyw
 
         return planeVisPos + Vec3(wx, wy, wz)
+    }
+
+    if (testedAirframe != null && testedAirframe.simTris.isNotEmpty() && frameType != FrameType.QUADROTOR) {
+        val refHalf = max(testedAirframe.halfSpanM, testedAirframe.halfLenM).coerceAtLeast(0.12f)
+        val meshWorldScale = 8.4f / refHalf
+        val lightDir = Vec3(0.42f, 0.85f, 0.35f).normalized()
+        val flexRatio = (flight.liveLoadG / testedAirframe.maxSafeG.toFloat().coerceAtLeast(1.5f)).coerceIn(0f, 1.4f)
+        val wingFlexUnits = (flexRatio * 0.95f).coerceIn(0f, 1.4f)
+
+        val simTris = ArrayList<SimCadTri>(testedAirframe.simTris.size)
+        for (tri in testedAirframe.simTris) {
+            fun xform(v: Vec3f): Vec3 {
+                val sf = (abs(v.x) / testedAirframe.halfSpanM.coerceAtLeast(0.08f)).coerceIn(0f, 1.2f)
+                val flexY = wingFlexUnits * sf * sf
+                return localToWorld(v.x * meshWorldScale, v.y * meshWorldScale + flexY, v.z * meshWorldScale)
+            }
+            val wa = xform(tri.a)
+            val wb = xform(tri.b)
+            val wc = xform(tri.c)
+            val pa = project(wa) ?: continue
+            val pb = project(wb) ?: continue
+            val pc = project(wc) ?: continue
+
+            val n = (wb - wa).cross(wc - wa).normalized()
+            val shade = (0.38f + 0.62f * abs(n.dot(lightDir))).coerceIn(0.30f, 1.0f)
+            val baseCol = when {
+                flight.isOverGWarning -> Color(0xFFEF5350)
+                flight.isStallWarning -> Color(0xFFFFA726)
+                flight.detectStage == SimDetectStage.NET_CAPTURED -> Color(0xFF66BB6A)
+                tri.partTag == 1 -> Color(0xFFECEFF1)
+                tri.partTag == 2 -> Color(0xFFFFB74D)
+                else -> Color(0xFF42A5F5)
+            }
+            val shaded = Color(
+                red = (baseCol.red * shade).coerceIn(0f, 1f),
+                green = (baseCol.green * shade).coerceIn(0f, 1f),
+                blue = (baseCol.blue * shade).coerceIn(0f, 1f),
+                alpha = 0.96f
+            )
+            val depth = (pa.depth + pb.depth + pc.depth) / 3f
+            simTris.add(SimCadTri(Offset(pa.x, pa.y), Offset(pb.x, pb.y), Offset(pc.x, pc.y), depth, shaded))
+        }
+        simTris.sortByDescending { it.depth }
+        for (st in simTris) {
+            val path = Path().apply {
+                moveTo(st.p0.x, st.p0.y)
+                lineTo(st.p1.x, st.p1.y)
+                lineTo(st.p2.x, st.p2.y)
+                close()
+            }
+            drawPath(path, color = st.fill)
+            drawPath(path, color = st.fill, style = Stroke(width = 0.65f))
+        }
+        return
     }
 
     if (frameType == FrameType.QUADROTOR) {

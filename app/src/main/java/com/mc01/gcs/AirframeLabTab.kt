@@ -63,7 +63,7 @@ private enum class StressLoadPreset(val label: String, val gLoad: Float, val isN
     NET_IMPACT("45° Net Hit", 6.0f, true)
 }
 
-private data class Vec3f(val x: Float, val y: Float, val z: Float) {
+internal data class Vec3f(val x: Float, val y: Float, val z: Float) {
     operator fun plus(o: Vec3f) = Vec3f(x + o.x, y + o.y, z + o.z)
     operator fun minus(o: Vec3f) = Vec3f(x - o.x, y - o.y, z - o.z)
     operator fun times(s: Float) = Vec3f(x * s, y * s, z * s)
@@ -80,14 +80,14 @@ private data class Vec3f(val x: Float, val y: Float, val z: Float) {
     )
 }
 
-private data class MeshTri(
+internal data class MeshTri(
     val a: Vec3f,
     val b: Vec3f,
     val c: Vec3f,
     val partTag: Int = 0 // 0 = wing, 1 = fuselage, 2 = tail
 )
 
-private data class ImportedCadMetrics(
+internal data class ImportedCadMetrics(
     val wingspanMm: Int,
     val lengthMm: Int,
     val heightMm: Int,
@@ -97,7 +97,7 @@ private data class ImportedCadMetrics(
     val planformFillRatio: Double // area / (span * length)
 )
 
-private data class AirframeMesh3D(
+internal data class AirframeMesh3D(
     val tris: List<MeshTri>,
     val sourceLabel: String,
     val halfSpanM: Float,
@@ -133,7 +133,7 @@ private data class AeroResult(
     val reynoldsNumber: Double
 )
 
-private data class StressResult(
+internal data class StressResult(
     val rootMomentNm: Double,
     val skinStressMpa: Double,
     val skinYieldMpa: Double,
@@ -147,7 +147,7 @@ private data class StressResult(
     val statusLabel: String
 )
 
-private data class TopSilhouette(
+internal data class TopSilhouette(
     val spanStations: Int,
     val zLeadNorm: FloatArray,
     val zTrailNorm: FloatArray,
@@ -156,12 +156,70 @@ private data class TopSilhouette(
     val estimatedSweepDeg: Double
 )
 
-private data class SideSilhouette(
+internal data class SideSilhouette(
     val lenStations: Int,
     val yTopNorm: FloatArray,
     val yBotNorm: FloatArray,
     val valid: BooleanArray
 )
+
+internal data class CadLabState(
+    val topPicName: String = "None",
+    val sidePicName: String = "None",
+    val topSil: TopSilhouette? = null,
+    val sideSil: SideSilhouette? = null,
+    val importedRawMesh: AirframeMesh3D? = null
+)
+
+internal data class TestedAirframeProfile(
+    val sourceLabel: String,
+    val simTris: List<MeshTri>,
+    val halfSpanM: Float,
+    val halfLenM: Float,
+    val spec: AirframeSpec,
+    val wingAreaM2: Double,
+    val aspectRatio: Double,
+    val wingLoadingGDm2: Double,
+    val stallSpeedMs: Double,
+    val recommendedCruiseMs: Double,
+    val safeApproachMs: Double,
+    val ldRatio: Double,
+    val maxSafeG: Double,
+    val netStopDistM: Double
+)
+
+private fun buildSimLightweightTris(mesh: AirframeMesh3D, maxSimTris: Int = 1150): List<MeshTri> {
+    if (mesh.tris.size <= maxSimTris) return mesh.tris
+    // Watertight re-clustering down to ~1,000 tris for buttery 30 FPS terrain+aircraft rendering in 3D Sim
+    var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+    var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+    var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+    val raw = FloatArray(mesh.tris.size * 9)
+    var idx = 0
+    for (t in mesh.tris) {
+        for (v in listOf(t.a, t.b, t.c)) {
+            raw[idx++] = v.x; raw[idx++] = v.y; raw[idx++] = v.z
+            if (v.x < minX) minX = v.x; if (v.x > maxX) maxX = v.x
+            if (v.y < minY) minY = v.y; if (v.y > maxY) maxY = v.y
+            if (v.z < minZ) minZ = v.z; if (v.z > maxZ) maxZ = v.z
+        }
+    }
+    val maxExt = max(maxX - minX, max(maxY - minY, maxZ - minZ)).coerceAtLeast(1e-4f)
+    val clustered = decimateWatertightVertexCluster(raw, minX, minY, minZ, maxExt, targetMaxTris = maxSimTris)
+    if (clustered.isEmpty()) return mesh.tris.take(maxSimTris)
+    val halfSpan = mesh.halfSpanM.coerceAtLeast(0.05f)
+    val halfLen = mesh.halfLenM.coerceAtLeast(0.05f)
+    return clustered.map { t ->
+        val avgAbsX = (abs(t.a.x) + abs(t.b.x) + abs(t.c.x)) / 3f
+        val avgZ = (t.a.z + t.b.z + t.c.z) / 3f
+        val tag = when {
+            avgZ < -halfLen * 0.60f -> 2
+            avgAbsX < halfSpan * 0.20f -> 1
+            else -> 0
+        }
+        MeshTri(t.a, t.b, t.c, tag)
+    }
+}
 
 @Composable
 internal fun AirframeLabTab(
@@ -172,6 +230,10 @@ internal fun AirframeLabTab(
     approachConfig: ApproachConfig,
     airframeSpec: AirframeSpec,
     onAirframeSpecChange: (AirframeSpec) -> Unit,
+    cadLabState: CadLabState,
+    onCadLabStateChange: (CadLabState) -> Unit,
+    deployedAirframe: TestedAirframeProfile?,
+    onDeployToSim3D: (TestedAirframeProfile) -> Unit,
     onApplyApproachSpeed: (Double) -> Unit,
     onStatus: (String) -> Unit
 ) {
@@ -186,12 +248,12 @@ internal fun AirframeLabTab(
     var orbitPitchDeg by remember { mutableFloatStateOf(24f) }
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
 
-    // CAD upload states
-    var topPicName by remember { mutableStateOf("None") }
-    var sidePicName by remember { mutableStateOf("None") }
-    var topSil by remember { mutableStateOf<TopSilhouette?>(null) }
-    var sideSil by remember { mutableStateOf<SideSilhouette?>(null) }
-    var importedRawMesh by remember { mutableStateOf<AirframeMesh3D?>(null) }
+    // Hoisted CAD upload states (persist cleanly when switching between Airframe and 3D Sim!)
+    val topPicName = cadLabState.topPicName
+    val sidePicName = cadLabState.sidePicName
+    val topSil = cadLabState.topSil
+    val sideSil = cadLabState.sideSil
+    val importedRawMesh = cadLabState.importedRawMesh
     var isProcessingCad by remember { mutableStateOf(false) }
 
     // Local editable String states so user can freely backspace, clear, and type numbers without cursor fighting!
@@ -229,7 +291,7 @@ internal fun AirframeLabTab(
         val cur = importedRawMesh ?: return
         val rotatedTris = cur.tris.map { t -> MeshTri(rotateFn(t.a), rotateFn(t.b), rotateFn(t.c), t.partTag) }
         val rebuilt = finalizeAlignedMeshFromMillimeterTris(rotatedTris, cur.sourceLabel)
-        importedRawMesh = rebuilt
+        onCadLabStateChange(cadLabState.copy(importedRawMesh = rebuilt))
         rebuilt.importedMetrics?.let { m ->
             val updated = airframeSpec.copy(
                 wingspanMm = m.wingspanMm.coerceIn(150, 5000),
@@ -299,9 +361,13 @@ internal fun AirframeLabTab(
                 mainHandler.post {
                     isProcessingCad = false
                     if (parsed != null) {
-                        importedRawMesh = null
-                        topSil = parsed
-                        topPicName = displayName
+                        onCadLabStateChange(
+                            cadLabState.copy(
+                                importedRawMesh = null,
+                                topSil = parsed,
+                                topPicName = displayName
+                            )
+                        )
                         val estChord = (airframeSpec.lengthMm * parsed.areaFraction).roundToInt().coerceIn(40, 650)
                         val nextSpec = airframeSpec.copy(
                             meanChordMm = estChord,
@@ -328,9 +394,13 @@ internal fun AirframeLabTab(
                 mainHandler.post {
                     isProcessingCad = false
                     if (parsed != null) {
-                        importedRawMesh = null
-                        sideSil = parsed
-                        sidePicName = displayName
+                        onCadLabStateChange(
+                            cadLabState.copy(
+                                importedRawMesh = null,
+                                sideSil = parsed,
+                                sidePicName = displayName
+                            )
+                        )
                         onStatus("Merged Side CAD profile ($displayName) into 3D model")
                     } else {
                         onStatus("Could not extract side profile — try a cleaner side-view CAD image")
@@ -350,11 +420,15 @@ internal fun AirframeLabTab(
                 mainHandler.post {
                     isProcessingCad = false
                     if (parsed != null) {
-                        importedRawMesh = parsed
-                        topSil = null
-                        sideSil = null
-                        topPicName = displayName
-                        sidePicName = "3D CAD Mesh"
+                        onCadLabStateChange(
+                            CadLabState(
+                                topPicName = displayName,
+                                sidePicName = "3D CAD Mesh",
+                                topSil = null,
+                                sideSil = null,
+                                importedRawMesh = parsed
+                            )
+                        )
                         val m = parsed.importedMetrics
                         if (m != null) {
                             val updated = airframeSpec.copy(
@@ -697,11 +771,7 @@ internal fun AirframeLabTab(
                                 }
                                 OutlinedButton(
                                     onClick = {
-                                        topSil = null
-                                        sideSil = null
-                                        importedRawMesh = null
-                                        topPicName = "None"
-                                        sidePicName = "None"
+                                        onCadLabStateChange(CadLabState())
                                         onStatus("Reset to parametric ${frameType.displayName} 3D model")
                                     },
                                     modifier = Modifier.height(32.dp),
@@ -1057,6 +1127,62 @@ internal fun AirframeLabTab(
                         }
                     }
                 }
+
+                HorizontalDivider(color = Color(0x3381D4FA))
+
+                // Persistent 1-Tap Deploy Tested Airframe -> 3D Sim Flight Testing!
+                val oneGStress = remember(airframeSpec, approachConfig.approachSpeedMs, netStopDistM) {
+                    computeAirframeStress(
+                        spec = airframeSpec,
+                        loadG = 1.0,
+                        isNetImpact = false,
+                        approachSpeedMs = approachConfig.approachSpeedMs,
+                        netStopDistM = netStopDistM.toDouble()
+                    )
+                }
+                val isSynced = deployedAirframe != null &&
+                    deployedAirframe.sourceLabel == activeMesh.sourceLabel &&
+                    deployedAirframe.spec == airframeSpec
+
+                Button(
+                    onClick = {
+                        val simTris = buildSimLightweightTris(activeMesh, maxSimTris = 1150)
+                        val maxSafeG = oneGStress.safetyFactor.coerceIn(1.2, 18.0)
+                        val recCruise = (aeroResult.stallSpeedMs * 1.65).coerceIn(12.0, 32.0)
+                        val profile = TestedAirframeProfile(
+                            sourceLabel = activeMesh.sourceLabel,
+                            simTris = simTris,
+                            halfSpanM = activeMesh.halfSpanM,
+                            halfLenM = activeMesh.halfLenM,
+                            spec = airframeSpec,
+                            wingAreaM2 = aeroResult.wingAreaM2,
+                            aspectRatio = aeroResult.aspectRatio,
+                            wingLoadingGDm2 = aeroResult.wingLoadingGDm2,
+                            stallSpeedMs = aeroResult.stallSpeedMs,
+                            recommendedCruiseMs = recCruise,
+                            safeApproachMs = aeroResult.safeApproachMs,
+                            ldRatio = aeroResult.ldRatio,
+                            maxSafeG = maxSafeG,
+                            netStopDistM = netStopDistM.toDouble()
+                        )
+                        onDeployToSim3D(profile)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isSynced) Color(0xFF2E7D32) else Color(0xFF00838F),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(36.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Icon(Icons.Default.FlightTakeoff, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (isSynced) "Updated in 3D Sim • Open Flight Test" else "Deploy Tested Airframe → 3D Sim",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
@@ -1137,7 +1263,7 @@ private fun computeAirframeAero(
     )
 }
 
-private fun computeAirframeStress(
+internal fun computeAirframeStress(
     spec: AirframeSpec,
     loadG: Double,
     isNetImpact: Boolean,
