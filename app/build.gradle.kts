@@ -12,8 +12,8 @@ android {
         applicationId = "com.mc01.gcs"
         minSdk = 26
         targetSdk = 34
-        versionCode = 18
-        versionName = "0.9.9"
+        versionCode = 19
+        versionName = "0.9.10"
     }
 
     compileOptions {

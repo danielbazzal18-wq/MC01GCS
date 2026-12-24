@@ -11,7 +11,6 @@ import android.os.Handler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -88,15 +87,30 @@ private data class MeshTri(
     val partTag: Int = 0 // 0 = wing, 1 = fuselage, 2 = tail
 )
 
+private data class ImportedCadMetrics(
+    val wingspanMm: Int,
+    val lengthMm: Int,
+    val heightMm: Int,
+    val meanChordMm: Int,
+    val thicknessPct: Double,
+    val sweepDeg: Double,
+    val planformFillRatio: Double // area / (span * length)
+)
+
 private data class AirframeMesh3D(
     val tris: List<MeshTri>,
     val sourceLabel: String,
     val halfSpanM: Float,
     val halfLenM: Float,
+    val baseSpanMm: Float = 1200f,
+    val baseLenMm: Float = 780f,
+    val baseHeightMm: Float = 180f,
+    val planformFillRatio: Double? = null,
     val extractedAreaM2: Double? = null,
     val extractedAspectRatio: Double? = null,
     val extractedSweepDeg: Double? = null,
-    val extractedMeanChordMm: Int? = null
+    val extractedMeanChordMm: Int? = null,
+    val importedMetrics: ImportedCadMetrics? = null
 )
 
 private data class AeroResult(
@@ -135,8 +149,8 @@ private data class StressResult(
 
 private data class TopSilhouette(
     val spanStations: Int,
-    val zLeadNorm: FloatArray,  // -0.5..+0.5 (+Z nose)
-    val zTrailNorm: FloatArray, // -0.5..+0.5
+    val zLeadNorm: FloatArray,
+    val zTrailNorm: FloatArray,
     val valid: BooleanArray,
     val areaFraction: Double,
     val estimatedSweepDeg: Double
@@ -144,7 +158,7 @@ private data class TopSilhouette(
 
 private data class SideSilhouette(
     val lenStations: Int,
-    val yTopNorm: FloatArray, // 0..1 normalized to length
+    val yTopNorm: FloatArray,
     val yBotNorm: FloatArray,
     val valid: BooleanArray
 )
@@ -180,6 +194,19 @@ internal fun AirframeLabTab(
     var importedRawMesh by remember { mutableStateOf<AirframeMesh3D?>(null) }
     var isProcessingCad by remember { mutableStateOf(false) }
 
+    // Local editable String states so user can freely backspace, clear, and type numbers without cursor fighting!
+    var weightText by remember { mutableStateOf(airframeSpec.weightGrams.toString()) }
+    var spanText by remember { mutableStateOf(airframeSpec.wingspanMm.toString()) }
+    var lenText by remember { mutableStateOf(airframeSpec.lengthMm.toString()) }
+    var chordText by remember { mutableStateOf(airframeSpec.meanChordMm.toString()) }
+
+    fun syncTextFieldsFromSpec(s: AirframeSpec) {
+        weightText = s.weightGrams.toString()
+        spanText = s.wingspanMm.toString()
+        lenText = s.lengthMm.toString()
+        chordText = s.meanChordMm.toString()
+    }
+
     // Test inputs
     var testAirspeedMs by remember(approachConfig.approachSpeedMs) { mutableFloatStateOf(18f) }
     var testAoaDeg by remember { mutableFloatStateOf(4.0f) }
@@ -197,8 +224,32 @@ internal fun AirframeLabTab(
         }
     }
 
+    // Apply orientation rotation to imported STL/OBJ and re-extract real aerodynamic metrics!
+    fun transformImportedMesh(opLabel: String, rotateFn: (Vec3f) -> Vec3f) {
+        val cur = importedRawMesh ?: return
+        val rotatedTris = cur.tris.map { t -> MeshTri(rotateFn(t.a), rotateFn(t.b), rotateFn(t.c), t.partTag) }
+        val rebuilt = finalizeAlignedMeshFromMillimeterTris(rotatedTris, cur.sourceLabel)
+        importedRawMesh = rebuilt
+        rebuilt.importedMetrics?.let { m ->
+            val updated = airframeSpec.copy(
+                wingspanMm = m.wingspanMm.coerceIn(150, 5000),
+                lengthMm = m.lengthMm.coerceIn(150, 4000),
+                meanChordMm = m.meanChordMm.coerceIn(30, 800),
+                thicknessPct = m.thicknessPct.coerceIn(6.0, 22.0),
+                sweepDeg = m.sweepDeg.coerceIn(0.0, 48.0)
+            )
+            onAirframeSpecChange(updated)
+            syncTextFieldsFromSpec(updated)
+            onStatus("$opLabel -> Span ${m.wingspanMm}mm x Len ${m.lengthMm}mm (Chord ~${m.meanChordMm}mm)")
+        }
+    }
+
     // Active 3D mesh (rebuilds cleanly when CAD pics, STL/OBJ, frameType, or dimensions change)
-    val activeMesh = remember(importedRawMesh, topSil, sideSil, frameType, airframeSpec.wingspanMm, airframeSpec.lengthMm, airframeSpec.meanChordMm, airframeSpec.thicknessPct, airframeSpec.sweepDeg) {
+    val activeMesh = remember(
+        importedRawMesh, topSil, sideSil, frameType,
+        airframeSpec.wingspanMm, airframeSpec.lengthMm, airframeSpec.meanChordMm,
+        airframeSpec.thicknessPct, airframeSpec.sweepDeg
+    ) {
         when {
             importedRawMesh != null -> scaleImportedMesh(importedRawMesh!!, airframeSpec)
             topSil != null -> buildMeshFromCadSilhouettes(topSil!!, sideSil, airframeSpec)
@@ -251,13 +302,13 @@ internal fun AirframeLabTab(
                         importedRawMesh = null
                         topSil = parsed
                         topPicName = displayName
-                        val estChord = (airframeSpec.lengthMm * parsed.areaFraction).roundToInt().coerceIn(80, 600)
-                        onAirframeSpecChange(
-                            airframeSpec.copy(
-                                meanChordMm = estChord,
-                                sweepDeg = parsed.estimatedSweepDeg.coerceIn(0.0, 48.0)
-                            )
+                        val estChord = (airframeSpec.lengthMm * parsed.areaFraction).roundToInt().coerceIn(40, 650)
+                        val nextSpec = airframeSpec.copy(
+                            meanChordMm = estChord,
+                            sweepDeg = parsed.estimatedSweepDeg.coerceIn(0.0, 48.0)
                         )
+                        onAirframeSpecChange(nextSpec)
+                        syncTextFieldsFromSpec(nextSpec)
                         onStatus("Reconstructed 3D model from Top CAD ($displayName)")
                     } else {
                         onStatus("Could not extract silhouette — try a cleaner top-view CAD image")
@@ -292,7 +343,7 @@ internal fun AirframeLabTab(
     val mesh3dPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             isProcessingCad = true
-            onStatus("Importing 3D CAD mesh (.STL / .OBJ)...")
+            onStatus("Importing & auto-aligning 3D CAD mesh (.STL / .OBJ)...")
             Thread {
                 val displayName = resolveUriDisplayName(context, uri)
                 val parsed = runCatching { parseStlOrObjFromUri(context, uri, displayName) }.getOrNull()
@@ -304,7 +355,21 @@ internal fun AirframeLabTab(
                         sideSil = null
                         topPicName = displayName
                         sidePicName = "3D CAD Mesh"
-                        onStatus("Loaded 3D CAD mesh: $displayName (${parsed.tris.size} tris)")
+                        val m = parsed.importedMetrics
+                        if (m != null) {
+                            val updated = airframeSpec.copy(
+                                wingspanMm = m.wingspanMm.coerceIn(150, 5000),
+                                lengthMm = m.lengthMm.coerceIn(150, 4000),
+                                meanChordMm = m.meanChordMm.coerceIn(30, 800),
+                                thicknessPct = m.thicknessPct.coerceIn(6.0, 22.0),
+                                sweepDeg = m.sweepDeg.coerceIn(0.0, 48.0)
+                            )
+                            onAirframeSpecChange(updated)
+                            syncTextFieldsFromSpec(updated)
+                            onStatus("Loaded $displayName (${parsed.tris.size} tris) — Span ${m.wingspanMm}mm x Len ${m.lengthMm}mm")
+                        } else {
+                            onStatus("Loaded 3D CAD mesh: $displayName (${parsed.tris.size} tris)")
+                        }
                     } else {
                         onStatus("Failed to parse file — supported formats: binary/ASCII .STL and .OBJ")
                     }
@@ -353,7 +418,7 @@ internal fun AirframeLabTab(
                     )
                 }
 
-                // Top-Left View Mode Switcher (3D CAD | Stress | Aero)
+                // Top-Left View Mode Switcher (3D CAD | Stress | Aero | Wire)
                 Surface(
                     color = Color(0xCC0A1828),
                     shape = RoundedCornerShape(10.dp),
@@ -386,7 +451,7 @@ internal fun AirframeLabTab(
                     }
                 }
 
-                // Top-Right Zoom & Reset Orbit Controls
+                // Top-Right Zoom & Reset Orbit Controls (+ Quick 90° Yaw when STL/OBJ is loaded)
                 Surface(
                     color = Color(0xCC0A1828),
                     shape = RoundedCornerShape(10.dp),
@@ -397,6 +462,22 @@ internal fun AirframeLabTab(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (importedRawMesh != null) {
+                            TextButton(
+                                onClick = { transformImportedMesh("Rotated 90°") { v -> Vec3f(v.z, v.y, -v.x) } },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text("90°", fontSize = 10.sp, color = Color(0xFF81D4FA))
+                            }
+                            TextButton(
+                                onClick = { transformImportedMesh("Flipped Nose") { v -> Vec3f(-v.x, v.y, -v.z) } },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text("180°", fontSize = 10.sp, color = Color(0xFF81D4FA))
+                            }
+                        }
                         IconButton(
                             onClick = { zoomScale = (zoomScale * 1.18f).coerceIn(0.45f, 2.8f) },
                             modifier = Modifier.size(28.dp)
@@ -437,7 +518,7 @@ internal fun AirframeLabTab(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Span ${airframeSpec.wingspanMm}mm • ${airframeSpec.weightGrams}g • ${airframeSpec.material.label} + ${airframeSpec.spar.label}",
+                            text = "Span ${airframeSpec.wingspanMm}mm × Len ${airframeSpec.lengthMm}mm • ${airframeSpec.weightGrams}g • ${airframeSpec.material.label} + ${airframeSpec.spar.label}",
                             color = Color(0xFFE0F2F1),
                             fontSize = 10.sp
                         )
@@ -507,7 +588,7 @@ internal fun AirframeLabTab(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Drag to orbit 3D • First-order analytical estimate",
+                                    text = "Cyan arrow = Nose (+Z) • Drag to orbit 3D",
                                     color = Color(0xFFB0BEC5),
                                     fontSize = 9.sp
                                 )
@@ -528,7 +609,7 @@ internal fun AirframeLabTab(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                            Text("Building 3D airframe mesh...", color = Color.White, fontSize = 12.sp)
+                            Text("Building watertight 3D airframe...", color = Color.White, fontSize = 12.sp)
                         }
                     }
                 }
@@ -582,14 +663,14 @@ internal fun AirframeLabTab(
 
                 when (rightSubTab) {
                     0 -> {
-                        // CAD Upload + Weight & Geometry Parameters
+                        // CAD Upload + Orientation Alignment + Weight & Geometry Parameters
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("1. Upload CAD Pics → 3D Model", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
+                            Text("1. Upload CAD Pics or .STL/.OBJ → 3D", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
                                     onClick = { topPicPicker.launch(arrayOf("image/*")) },
@@ -630,15 +711,41 @@ internal fun AirframeLabTab(
                                 }
                             }
 
+                            if (importedRawMesh != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                    FilledTonalButton(
+                                        onClick = { transformImportedMesh("Yaw 90°") { v -> Vec3f(v.z, v.y, -v.x) } },
+                                        modifier = Modifier.weight(1f).height(30.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Yaw 90°", fontSize = 10.sp, maxLines = 1)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { transformImportedMesh("Flip Nose") { v -> Vec3f(-v.x, v.y, -v.z) } },
+                                        modifier = Modifier.weight(1f).height(30.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Flip Nose", fontSize = 10.sp, maxLines = 1)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { transformImportedMesh("Flip Up") { v -> Vec3f(-v.x, -v.y, v.z) } },
+                                        modifier = Modifier.weight(1f).height(30.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Flip Up", fontSize = 10.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+
                             Surface(
                                 color = Color(0x55122942),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Text("Top: $topPicName  •  Side: $sidePicName", fontSize = 10.sp, color = Color(0xFFE0F2F1), maxLines = 1)
+                                    Text("Source: $topPicName", fontSize = 10.sp, color = Color(0xFFE0F2F1), maxLines = 1)
                                     Text(
-                                        "Area: ${fmt(aeroResult.wingAreaM2, 3)} m²  •  AR: ${fmt(aeroResult.aspectRatio, 2)}  •  Sweep: ${airframeSpec.sweepDeg.roundToInt()}°",
+                                        "Wing Area: ${fmt(aeroResult.wingAreaM2, 3)} m²  •  AR: ${fmt(aeroResult.aspectRatio, 2)}  •  Sweep: ${airframeSpec.sweepDeg.roundToInt()}°",
                                         fontSize = 10.sp,
                                         color = Color(0xFF80DEEA)
                                     )
@@ -650,10 +757,14 @@ internal fun AirframeLabTab(
                             Text("2. Weight & Frame Dimensions ($aircraftName)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedTextField(
-                                    value = airframeSpec.weightGrams.toString(),
+                                    value = weightText,
                                     onValueChange = { raw ->
-                                        raw.filter(Char::isDigit).toIntOrNull()?.let { v ->
-                                            onAirframeSpecChange(airframeSpec.copy(weightGrams = v.coerceIn(150, 15000)))
+                                        val digits = raw.filter(Char::isDigit).take(5)
+                                        weightText = digits
+                                        digits.toIntOrNull()?.let { v ->
+                                            if (v in 50..25000) {
+                                                onAirframeSpecChange(airframeSpec.copy(weightGrams = v))
+                                            }
                                         }
                                     },
                                     label = { Text("Weight (g)", fontSize = 10.sp) },
@@ -662,10 +773,14 @@ internal fun AirframeLabTab(
                                     modifier = Modifier.weight(1f)
                                 )
                                 OutlinedTextField(
-                                    value = airframeSpec.wingspanMm.toString(),
+                                    value = spanText,
                                     onValueChange = { raw ->
-                                        raw.filter(Char::isDigit).toIntOrNull()?.let { v ->
-                                            onAirframeSpecChange(airframeSpec.copy(wingspanMm = v.coerceIn(300, 4000)))
+                                        val digits = raw.filter(Char::isDigit).take(4)
+                                        spanText = digits
+                                        digits.toIntOrNull()?.let { v ->
+                                            if (v in 150..5000) {
+                                                onAirframeSpecChange(airframeSpec.copy(wingspanMm = v))
+                                            }
                                         }
                                     },
                                     label = { Text("Span (mm)", fontSize = 10.sp) },
@@ -677,10 +792,14 @@ internal fun AirframeLabTab(
 
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedTextField(
-                                    value = airframeSpec.lengthMm.toString(),
+                                    value = lenText,
                                     onValueChange = { raw ->
-                                        raw.filter(Char::isDigit).toIntOrNull()?.let { v ->
-                                            onAirframeSpecChange(airframeSpec.copy(lengthMm = v.coerceIn(250, 3000)))
+                                        val digits = raw.filter(Char::isDigit).take(4)
+                                        lenText = digits
+                                        digits.toIntOrNull()?.let { v ->
+                                            if (v in 150..4000) {
+                                                onAirframeSpecChange(airframeSpec.copy(lengthMm = v))
+                                            }
                                         }
                                     },
                                     label = { Text("Length (mm)", fontSize = 10.sp) },
@@ -689,10 +808,14 @@ internal fun AirframeLabTab(
                                     modifier = Modifier.weight(1f)
                                 )
                                 OutlinedTextField(
-                                    value = airframeSpec.meanChordMm.toString(),
+                                    value = chordText,
                                     onValueChange = { raw ->
-                                        raw.filter(Char::isDigit).toIntOrNull()?.let { v ->
-                                            onAirframeSpecChange(airframeSpec.copy(meanChordMm = v.coerceIn(60, 700)))
+                                        val digits = raw.filter(Char::isDigit).take(4)
+                                        chordText = digits
+                                        digits.toIntOrNull()?.let { v ->
+                                            if (v in 30..800) {
+                                                onAirframeSpecChange(airframeSpec.copy(meanChordMm = v))
+                                            }
                                         }
                                     },
                                     label = { Text("Chord (mm)", fontSize = 10.sp) },
@@ -710,13 +833,13 @@ internal fun AirframeLabTab(
                                 Slider(
                                     value = airframeSpec.thicknessPct.toFloat(),
                                     onValueChange = { onAirframeSpecChange(airframeSpec.copy(thicknessPct = it.roundToInt().toDouble())) },
-                                    valueRange = 7f..18f,
+                                    valueRange = 6f..22f,
                                     modifier = Modifier.weight(1f).height(26.dp)
                                 )
                                 Slider(
                                     value = airframeSpec.sweepDeg.toFloat(),
                                     onValueChange = { onAirframeSpecChange(airframeSpec.copy(sweepDeg = it.roundToInt().toDouble())) },
-                                    valueRange = 0f..40f,
+                                    valueRange = 0f..45f,
                                     modifier = Modifier.weight(1f).height(26.dp)
                                 )
                                 Slider(
@@ -949,10 +1072,10 @@ private fun computeAirframeAero(
     airspeedMs: Double,
     aoaDeg: Double
 ): AeroResult {
-    val b = (spec.wingspanMm / 1000.0).coerceAtLeast(0.25)
-    val c = (spec.meanChordMm / 1000.0).coerceAtLeast(0.05)
+    val b = (spec.wingspanMm / 1000.0).coerceAtLeast(0.15)
+    val c = (spec.meanChordMm / 1000.0).coerceAtLeast(0.03)
     val sArea = mesh.extractedAreaM2 ?: (b * c)
-    val ar = (b * b) / sArea.coerceAtLeast(0.01)
+    val ar = (b * b) / sArea.coerceAtLeast(0.005)
     val weightKg = spec.weightGrams / 1000.0
     val weightN = weightKg * 9.81
     val rho = ((weather.pressureHpa * 100.0) / (287.05 * (weather.tempC + 273.15))).coerceIn(0.85, 1.45)
@@ -988,9 +1111,9 @@ private fun computeAirframeAero(
     val powerMechW = dragN * airspeedMs
     val powerElecW = powerMechW / 0.62
 
-    val vStall = sqrt((2.0 * weightN) / (rho * sArea * clMax).coerceAtLeast(0.01))
+    val vStall = sqrt((2.0 * weightN) / (rho * sArea * clMax).coerceAtLeast(0.005))
     val safeAppr = (vStall * 1.35).coerceIn(10.0, 24.0)
-    val wingLoadingGDm2 = spec.weightGrams.toDouble() / (sArea * 100.0).coerceAtLeast(0.5)
+    val wingLoadingGDm2 = spec.weightGrams.toDouble() / (sArea * 100.0).coerceAtLeast(0.25)
     val reynolds = (rho * airspeedMs * c) / 1.81e-5
 
     return AeroResult(
@@ -1021,8 +1144,8 @@ private fun computeAirframeStress(
     approachSpeedMs: Double,
     netStopDistM: Double
 ): StressResult {
-    val b = (spec.wingspanMm / 1000.0).coerceAtLeast(0.25)
-    val c = (spec.meanChordMm / 1000.0).coerceAtLeast(0.05)
+    val b = (spec.wingspanMm / 1000.0).coerceAtLeast(0.15)
+    val c = (spec.meanChordMm / 1000.0).coerceAtLeast(0.03)
     val weightKg = spec.weightGrams / 1000.0
     val weightN = weightKg * 9.81
 
@@ -1031,7 +1154,7 @@ private fun computeAirframeStress(
     val yCp = (4.0 / (3.0 * PI)) * halfSpan
     val mRootNm = fHalfN * yCp
 
-    val hRoot = (c * (spec.thicknessPct / 100.0)).coerceAtLeast(0.010)
+    val hRoot = (c * (spec.thicknessPct / 100.0)).coerceAtLeast(0.008)
     val wallM = spec.material.wallMm / 1000.0
     val hInner = (hRoot - 2.0 * wallM).coerceAtLeast(0.001)
     val bEff = c * 0.45
@@ -1048,7 +1171,6 @@ private fun computeAirframeStress(
     val eiSpar = eSparPa * iSpar
     val eiTotal = (eiSkin + eiSpar).coerceAtLeast(1e-5)
 
-    // Root joint stress concentration factor k=2.2 for thin-wall printed/molded wing root
     val skinStressMpa = ((2.2 * mRootNm * (hRoot * 0.5) * eSkinPa) / eiTotal) / 1e6
     val sparStressMpa = if (eiSpar > 0.0) {
         ((1.3 * mRootNm * (doM * 0.5) * eSparPa) / eiTotal) / 1e6
@@ -1058,11 +1180,10 @@ private fun computeAirframeStress(
 
     val tipDeflMm = ((fHalfN * halfSpan.pow(3)) / (8.0 * eiTotal)) * 1000.0
 
-    // Net impact check: nose + leading-edge deceleration distributed across front bulkhead shell
     val netG = (approachSpeedMs * approachSpeedMs) / (2.0 * 9.81 * netStopDistM.coerceAtLeast(0.5))
     val netForceN = weightKg * netG * 9.81
     val noseContactAreaM2 = (0.045 * wallM * 4.0).coerceAtLeast(1e-5)
-    val netNoseStressMpa = (netForceN / noseContactAreaM2) / 1e6 * 0.35 // mesh distributes impact across leading edge + nose
+    val netNoseStressMpa = (netForceN / noseContactAreaM2) / 1e6 * 0.35
 
     val sfSkin = spec.material.yieldMpa / skinStressMpa.coerceAtLeast(1e-4)
     val sfSpar = if (sparStressMpa > 1e-4) spar.yieldMpa / sparStressMpa else 99.0
@@ -1098,7 +1219,6 @@ private fun buildForegroundMask(bmp: Bitmap): BooleanArray {
     val pixels = IntArray(w * h)
     bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-    // Sample corners to auto-detect background color (works for white CAD sheets OR dark CAD viewports!)
     val corners = listOf(
         pixels[0], pixels[w - 1], pixels[(h - 1) * w], pixels[h * w - 1],
         pixels[w / 2], pixels[(h - 1) * w + w / 2]
@@ -1171,7 +1291,6 @@ private fun extractTopSilhouetteFromUri(context: Context, uri: Uri): TopSilhouet
         val boxH = maxY - minY + 1
         if (fgCount < 40 || boxW < 12 || boxH < 12) return null
 
-        // Determine orientation: assume wider axis is wingspan (rotate sampling if plane points left-right)
         val spanAlongX = boxW >= boxH
         val stations = 36
         val zLead = FloatArray(stations)
@@ -1194,7 +1313,6 @@ private fun extractTopSilhouetteFromUri(context: Context, uri: Uri): TopSilhouet
                     }
                 }
                 if (first >= 0 && last > first) {
-                    // Top of image (minY) = nose (+0.5), bottom (maxY) = tail (-0.5)
                     zLead[i] = 0.5f - (first - minY).toFloat() / boxH.toFloat()
                     zTrail[i] = 0.5f - (last - minY).toFloat() / boxH.toFloat()
                     valid[i] = true
@@ -1220,7 +1338,6 @@ private fun extractTopSilhouetteFromUri(context: Context, uri: Uri): TopSilhouet
         }
         if (validCount < 6) return null
 
-        // Enforce left-right symmetry for clean aircraft mesh
         for (i in 0 until stations / 2) {
             val j = stations - 1 - i
             if (valid[i] && valid[j]) {
@@ -1235,7 +1352,6 @@ private fun extractTopSilhouetteFromUri(context: Context, uri: Uri): TopSilhouet
             }
         }
 
-        // Estimate leading-edge sweep angle between root (mid) and 80% semispan
         val midIdx = stations / 2
         val tipIdx = (stations * 0.88f).roundToInt().coerceIn(midIdx + 1, stations - 1)
         val dzSweep = (zLead[midIdx] - zLead[tipIdx]).coerceAtLeast(0f)
@@ -1287,7 +1403,7 @@ private fun extractSideSilhouetteFromUri(context: Context, uri: Uri): SideSilhou
         val aspect = (boxH.toFloat() / boxW.toFloat()).coerceIn(0.08f, 0.45f)
 
         for (i in 0 until stations) {
-            val u = i.toFloat() / (stations - 1) // 0 = nose (left), 1 = tail (right)
+            val u = i.toFloat() / (stations - 1)
             val px = (minX + u * (boxW - 1)).roundToInt().coerceIn(0, w - 1)
             var first = -1
             var last = -1
@@ -1320,9 +1436,8 @@ private fun buildMeshFromCadSilhouettes(
     val lenM = spec.lengthMm / 1000f
     val halfSpan = spanM * 0.5f
     val halfLen = lenM * 0.5f
-    val tc = (spec.thicknessPct / 100.0).toFloat().coerceIn(0.06f, 0.20f)
+    val tc = (spec.thicknessPct / 100.0).toFloat().coerceIn(0.06f, 0.22f)
 
-    // 1. Loft 3D NACA airfoil wing cross-sections across all valid span stations from Top CAD Pic
     val chordSamples = 7
     val nacaX = floatArrayOf(0.0f, 0.08f, 0.22f, 0.40f, 0.62f, 0.82f, 1.0f)
     val nacaT = floatArrayOf(0.0f, 0.42f, 0.50f, 0.46f, 0.34f, 0.18f, 0.02f)
@@ -1357,16 +1472,13 @@ private fun buildMeshFromCadSilhouettes(
 
         val tag = if (abs((i + 0.5f) / (top.spanStations - 1) - 0.5f) < 0.09f) 1 else 0
         for (k in 0 until chordSamples - 1) {
-            // Upper wing skin
             tris.add(MeshTri(u0[k], u1[k], u1[k + 1], tag))
             tris.add(MeshTri(u0[k], u1[k + 1], u0[k + 1], tag))
-            // Lower wing skin
             tris.add(MeshTri(l0[k], l1[k + 1], l1[k], tag))
             tris.add(MeshTri(l0[k], l0[k + 1], l1[k + 1], tag))
         }
     }
 
-    // 2. If Side CAD pic was uploaded, loft true fuselage & vertical tail silhouette along centerline!
     if (side != null) {
         val fuseHalfW = (spanM * 0.055f).coerceIn(0.03f, 0.11f)
         for (i in 0 until side.lenStations - 1) {
@@ -1388,7 +1500,6 @@ private fun buildMeshFromCadSilhouettes(
             val bL1 = Vec3f(-w1, yb1, z1); val bR1 = Vec3f(w1, yb1, z1)
 
             val pTag = if (u0 > 0.72f && yt0 > fuseHalfW * 1.1f) 2 else 1
-            // Left, Right, Top, Bottom walls
             tris.add(MeshTri(tL0, tL1, bL1, pTag)); tris.add(MeshTri(tL0, bL1, bL0, pTag))
             tris.add(MeshTri(tR0, bR1, tR1, pTag)); tris.add(MeshTri(tR0, bR0, bR1, pTag))
             tris.add(MeshTri(tL0, tR0, tR1, pTag)); tris.add(MeshTri(tL0, tR1, tL1, pTag))
@@ -1403,14 +1514,14 @@ private fun buildMeshFromCadSilhouettes(
         sourceLabel = label,
         halfSpanM = halfSpan,
         halfLenM = halfLen,
-        extractedAreaM2 = areaAcc.coerceAtLeast(0.02),
+        extractedAreaM2 = areaAcc.coerceAtLeast(0.01),
         extractedAspectRatio = ar,
         extractedSweepDeg = top.estimatedSweepDeg,
         extractedMeanChordMm = ((areaAcc / spanM) * 1000.0).roundToInt()
     )
 }
 
-// ======================= DIRECT .STL / .OBJ CAD PARSER =======================
+// ======================= WATERTIGHT .STL / .OBJ CAD PARSER + SYMMETRY AUTO-ALIGN =======================
 
 private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String): AirframeMesh3D? {
     val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
@@ -1422,24 +1533,151 @@ private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String
             val n = bis.read(buf)
             if (n <= 0) break
             total += n
-            if (total > 24 * 1024 * 1024) break // Cap at 24MB for mobile RAM safety
+            if (total > 32 * 1024 * 1024) break
             out.write(buf, 0, n)
         }
         out.toByteArray()
     } ?: return null
 
     val lower = displayName.lowercase()
-    val rawTris = when {
-        lower.endsWith(".obj") -> parseObjBytes(bytes)
-        else -> parseStlBytes(bytes)
+    val rawFloats = when {
+        lower.endsWith(".obj") -> parseObjFloatArray(bytes)
+        else -> parseStlFloatArray(bytes)
     }
-    if (rawTris.isEmpty()) return null
+    val rawTriCount = rawFloats.size / 9
+    if (rawTriCount == 0) return null
 
-    // Normalize bounding box so largest horizontal axis = X (wingspan), second = Z (length), vertical = Y
+    // 1. Compute raw bounding box across ALL triangles
     var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
     var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
     var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
-    for (t in rawTris) {
+    var vi = 0
+    while (vi < rawFloats.size) {
+        val x = rawFloats[vi]; val y = rawFloats[vi + 1]; val z = rawFloats[vi + 2]
+        if (x < minX) minX = x; if (x > maxX) maxX = x
+        if (y < minY) minY = y; if (y > maxY) maxY = y
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+        vi += 3
+    }
+    val ext = floatArrayOf(
+        (maxX - minX).coerceAtLeast(1e-4f),
+        (maxY - minY).coerceAtLeast(1e-4f),
+        (maxZ - minZ).coerceAtLeast(1e-4f)
+    )
+    val ctr = floatArrayOf((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f)
+    val maxExt = max(ext[0], max(ext[1], ext[2]))
+
+    // Auto-detect STL CAD units -> convert to millimeters!
+    val unitToMm = when {
+        maxExt in 0.08f..6.5f -> 1000f    // meters -> mm
+        maxExt in 6.5f..65f -> 10f        // centimeters -> mm
+        else -> 1f                        // already mm (standard for 3D printing / CAD)
+    }
+
+    // 2. Watertight Adaptive Vertex-Clustering Decimation (NEVER skips random triangles!)
+    val decimated = decimateWatertightVertexCluster(rawFloats, minX, minY, minZ, maxExt, targetMaxTris = 2800)
+    if (decimated.isEmpty()) return null
+
+    // 3. Auto-detect Up axis (smallest extent) and Wingspan vs Length via 3D bilateral mirror symmetry!
+    val upAxis = when {
+        ext[0] <= ext[1] && ext[0] <= ext[2] -> 0
+        ext[1] <= ext[0] && ext[1] <= ext[2] -> 1
+        else -> 2
+    }
+    val horizAxes = (0..2).filter { it != upAxis }
+    val h0 = horizAxes[0]
+    val h1 = horizAxes[1]
+
+    fun axisVal(v: Vec3f, axis: Int): Float = when (axis) {
+        0 -> v.x; 1 -> v.y; else -> v.z
+    }
+    val mins = floatArrayOf(minX, minY, minZ)
+
+    val gRes = 32
+    val uRes = 16
+    val occ = HashSet<Int>(decimated.size)
+    for (t in decimated) {
+        for (v in listOf(t.a, t.b, t.c)) {
+            val i0 = (((axisVal(v, h0) - mins[h0]) / ext[h0]) * gRes).toInt().coerceIn(0, gRes - 1)
+            val i1 = (((axisVal(v, h1) - mins[h1]) / ext[h1]) * gRes).toInt().coerceIn(0, gRes - 1)
+            val iu = (((axisVal(v, upAxis) - mins[upAxis]) / ext[upAxis]) * uRes).toInt().coerceIn(0, uRes - 1)
+            occ.add((i0 shl 10) or (i1 shl 5) or iu)
+        }
+    }
+
+    var hitsH0 = 0
+    var hitsH1 = 0
+    for (code in occ) {
+        val i0 = (code shr 10) and 31
+        val i1 = (code shr 5) and 31
+        val iu = code and 31
+        if (occ.contains(((gRes - 1 - i0) shl 10) or (i1 shl 5) or iu)) hitsH0 += 1
+        if (occ.contains((i0 shl 10) or ((gRes - 1 - i1) shl 5) or iu)) hitsH1 += 1
+    }
+    val symH0 = hitsH0.toFloat() / occ.size.coerceAtLeast(1)
+    val symH1 = hitsH1.toFloat() / occ.size.coerceAtLeast(1)
+
+    // Higher mirror symmetry = Left-Right Wingspan axis!
+    val spanAxis: Int
+    val lenAxis: Int
+    if (symH0 > symH1 + 0.04f) {
+        spanAxis = h0; lenAxis = h1
+    } else if (symH1 > symH0 + 0.04f) {
+        spanAxis = h1; lenAxis = h0
+    } else {
+        if (ext[h0] >= ext[h1]) { spanAxis = h0; lenAxis = h1 } else { spanAxis = h1; lenAxis = h0 }
+    }
+
+    // 4. Identify Tail end (-Z) vs Nose end (+Z) by vertical fin / tail height asymmetry
+    var posMinU = Float.MAX_VALUE; var posMaxU = -Float.MAX_VALUE
+    var negMinU = Float.MAX_VALUE; var negMaxU = -Float.MAX_VALUE
+    val posThresh = ctr[lenAxis] + ext[lenAxis] * 0.25f
+    val negThresh = ctr[lenAxis] - ext[lenAxis] * 0.25f
+    for (t in decimated) {
+        for (v in listOf(t.a, t.b, t.c)) {
+            val lv = axisVal(v, lenAxis)
+            val uv = axisVal(v, upAxis)
+            if (lv > posThresh) {
+                if (uv < posMinU) posMinU = uv
+                if (uv > posMaxU) posMaxU = uv
+            } else if (lv < negThresh) {
+                if (uv < negMinU) negMinU = uv
+                if (uv > negMaxU) negMaxU = uv
+            }
+        }
+    }
+    val posTailSpan = if (posMaxU > posMinU) posMaxU - posMinU else 0f
+    val negTailSpan = if (negMaxU > negMinU) negMaxU - negMinU else 0f
+    // Tail end goes to -Z, Nose goes to +Z (into incoming airflow!)
+    val lenSign = if (posTailSpan > negTailSpan + ext[upAxis] * 0.06f) -1f else 1f
+
+    // Ensure vertical tail fin points UP (+Y)
+    val tailAbove = if (lenSign < 0f) (posMaxU - ctr[upAxis]) else (negMaxU - ctr[upAxis])
+    val tailBelow = if (lenSign < 0f) (ctr[upAxis] - posMinU) else (ctr[upAxis] - negMinU)
+    val upSign = if (tailBelow > tailAbove * 1.15f) -1f else 1f
+
+    // Transform decimated mesh into right-handed millimeter coordinates: X = wingspan, Y = up, Z = nose (+Z)
+    val alignedMmTris = decimated.map { t ->
+        fun mapPt(v: Vec3f): Vec3f {
+            val sx = (axisVal(v, spanAxis) - ctr[spanAxis]) * unitToMm
+            val sy = (axisVal(v, upAxis) - ctr[upAxis]) * upSign * unitToMm
+            val sz = (axisVal(v, lenAxis) - ctr[lenAxis]) * lenSign * unitToMm
+            return Vec3f(sx, sy, sz)
+        }
+        MeshTri(mapPt(t.a), mapPt(t.b), mapPt(t.c), 0)
+    }
+
+    return finalizeAlignedMeshFromMillimeterTris(alignedMmTris, "3D CAD: $displayName")
+}
+
+private fun finalizeAlignedMeshFromMillimeterTris(
+    mmTris: List<MeshTri>,
+    sourceLabel: String
+): AirframeMesh3D {
+    var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+    var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+    var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+    for (t in mmTris) {
         for (v in listOf(t.a, t.b, t.c)) {
             if (v.x < minX) minX = v.x; if (v.x > maxX) maxX = v.x
             if (v.y < minY) minY = v.y; if (v.y > maxY) maxY = v.y
@@ -1449,75 +1687,312 @@ private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String
     val cx = (minX + maxX) * 0.5f
     val cy = (minY + maxY) * 0.5f
     val cz = (minZ + maxZ) * 0.5f
-    val sx = (maxX - minX).coerceAtLeast(1e-4f)
-    val sy = (maxY - minY).coerceAtLeast(1e-4f)
-    val sz = (maxZ - minZ).coerceAtLeast(1e-4f)
-    val maxSpanRaw = max(sx, max(sy, sz))
+    val spanMm = (maxX - minX).coerceAtLeast(10f)
+    val heightMm = (maxY - minY).coerceAtLeast(5f)
+    val lenMm = (maxZ - minZ).coerceAtLeast(10f)
 
-    // Remap axes so largest extent is X (wingspan), smallest is Y (thickness/height)
-    val remap: (Vec3f) -> Vec3f = { v ->
-        val dx = (v.x - cx) / maxSpanRaw
-        val dy = (v.y - cy) / maxSpanRaw
-        val dz = (v.z - cz) / maxSpanRaw
-        if (sz < sy && sz < sx) {
-            // CAD Z-up convention (SolidWorks/Fusion/Blender STL) -> convert Z-up to Y-up
-            if (sx >= sy) Vec3f(dx, dz, dy) else Vec3f(dy, dz, dx)
-        } else {
-            if (sx >= sz) Vec3f(dx, dy, dz) else Vec3f(dz, dy, dx)
+    // Center & assign semantic partTag (0=wing, 1=fuselage, 2=tail) for clean visual shading
+    val centered = mmTris.map { t ->
+        val a = Vec3f(t.a.x - cx, t.a.y - cy, t.a.z - cz)
+        val b = Vec3f(t.b.x - cx, t.b.y - cy, t.b.z - cz)
+        val c = Vec3f(t.c.x - cx, t.c.y - cy, t.c.z - cz)
+        val avgAbsX = (abs(a.x) + abs(b.x) + abs(c.x)) / 3f
+        val avgZ = (a.z + b.z + c.z) / 3f
+        val tag = when {
+            avgZ < -lenMm * 0.30f -> 2
+            avgAbsX < spanMm * 0.10f -> 1
+            else -> 0
+        }
+        MeshTri(a, b, c, tag)
+    }
+
+    // Rasterize aligned top-down (X, Z) planform onto 80x80 grid to measure REAL wing area, chord & sweep!
+    val gW = 80
+    val gH = 80
+    val grid = BooleanArray(gW * gH)
+    val halfSpan = spanMm * 0.5f
+    val halfLen = lenMm * 0.5f
+
+    for (t in centered) {
+        val ax = ((t.a.x + halfSpan) / spanMm) * (gW - 1)
+        val az = ((t.a.z + halfLen) / lenMm) * (gH - 1)
+        val bx = ((t.b.x + halfSpan) / spanMm) * (gW - 1)
+        val bz = ((t.b.z + halfLen) / lenMm) * (gH - 1)
+        val cx2 = ((t.c.x + halfSpan) / spanMm) * (gW - 1)
+        val cz2 = ((t.c.z + halfLen) / lenMm) * (gH - 1)
+
+        val x0 = floor(min(ax, min(bx, cx2))).toInt().coerceIn(0, gW - 1)
+        val x1 = ceil(max(ax, max(bx, cx2))).toInt().coerceIn(0, gW - 1)
+        val z0 = floor(min(az, min(bz, cz2))).toInt().coerceIn(0, gH - 1)
+        val z1 = ceil(max(az, max(bz, cz2))).toInt().coerceIn(0, gH - 1)
+
+        val denom = (bz - cz2) * (ax - cx2) + (cx2 - bx) * (az - cz2)
+        if (abs(denom) < 1e-4f) {
+            grid[z0 * gW + x0] = true
+            continue
+        }
+        for (gz in z0..z1) {
+            val pz = gz + 0.5f
+            for (gx in x0..x1) {
+                val px = gx + 0.5f
+                val w1 = ((bz - cz2) * (px - cx2) + (cx2 - bx) * (pz - cz2)) / denom
+                val w2 = ((cz2 - az) * (px - cx2) + (ax - cx2) * (pz - cz2)) / denom
+                val w3 = 1f - w1 - w2
+                if (w1 >= -0.05f && w2 >= -0.05f && w3 >= -0.05f) {
+                    grid[gz * gW + gx] = true
+                }
+            }
         }
     }
 
-    val normTris = rawTris.map { t ->
-        val a = remap(t.a); val b = remap(t.b); val c = remap(t.c)
-        val avgAbsX = (abs(a.x) + abs(b.x) + abs(c.x)) / 3f
-        MeshTri(a, b, c, if (avgAbsX < 0.08f) 1 else 0)
+    var occupiedTotal = 0
+    var wingChordSum = 0.0
+    var wingColCount = 0
+    val colLeadZ = FloatArray(gW) { Float.NaN }
+    for (gx in 0 until gW) {
+        var minGz = gH
+        var maxGz = -1
+        var colCells = 0
+        for (gz in 0 until gH) {
+            if (grid[gz * gW + gx]) {
+                occupiedTotal += 1
+                colCells += 1
+                if (gz < minGz) minGz = gz
+                if (gz > maxGz) maxGz = gz
+            }
+        }
+        val spanFrac = abs((gx.toFloat() / (gW - 1)) - 0.5f) * 2f // 0 at fuselage, 1 at tip
+        if (colCells > 0 && spanFrac in 0.22f..0.92f) {
+            // Measure actual wing chord outside fuselage!
+            wingChordSum += (colCells.toDouble() / gH.toDouble()) * lenMm.toDouble()
+            wingColCount += 1
+            colLeadZ[gx] = ((maxGz.toFloat() / (gH - 1)) - 0.5f) * lenMm
+        }
+    }
+
+    val fillRatio = (occupiedTotal.toDouble() / (gW * gH).toDouble()).coerceIn(0.08, 0.85)
+    // Wing-only mean chord (falls back cleanly if silhouette is blended wing-body)
+    val wingChordMm = if (wingColCount >= 6) {
+        (wingChordSum / wingColCount).roundToInt().coerceIn(30, 800)
+    } else {
+        (lenMm * fillRatio).roundToInt().coerceIn(30, 800)
+    }
+
+    // Measure wing airfoil thickness % in mid-span wing stations (excluding tall fuselage & tail fin)
+    var wMinY = Float.MAX_VALUE
+    var wMaxY = -Float.MAX_VALUE
+    for (t in centered) {
+        for (v in listOf(t.a, t.b, t.c)) {
+            val sf = abs(v.x) / halfSpan
+            if (sf in 0.30f..0.80f) {
+                if (v.y < wMinY) wMinY = v.y
+                if (v.y > wMaxY) wMaxY = v.y
+            }
+        }
+    }
+    val wingThickMm = if (wMaxY > wMinY) (wMaxY - wMinY) else (wingChordMm * 0.12f)
+    val estTcPct = ((wingThickMm / wingChordMm.toFloat().coerceAtLeast(15f)) * 100.0).coerceIn(7.0, 20.0)
+
+    // Estimate leading-edge sweep between 25% and 82% semispan
+    val idxInner = ((0.5f + 0.14f) * (gW - 1)).roundToInt().coerceIn(0, gW - 1)
+    val idxOuter = ((0.5f + 0.42f) * (gW - 1)).roundToInt().coerceIn(0, gW - 1)
+    val estSweep = if (!colLeadZ[idxInner].isNaN() && !colLeadZ[idxOuter].isNaN()) {
+        val dz = (colLeadZ[idxInner] - colLeadZ[idxOuter]).coerceAtLeast(0f)
+        val dx = ((idxOuter - idxInner).toFloat() / (gW - 1)) * spanMm
+        Math.toDegrees(atan2(dz.toDouble(), dx.toDouble().coerceAtLeast(10.0))).coerceIn(0.0, 45.0)
+    } else {
+        8.0
+    }
+
+    val spanM = spanMm / 1000.0
+    val lenM = lenMm / 1000.0
+    val estWingAreaM2 = (spanM * (wingChordMm / 1000.0)).coerceAtLeast(spanM * lenM * fillRatio * 0.55)
+
+    val metrics = ImportedCadMetrics(
+        wingspanMm = spanMm.roundToInt(),
+        lengthMm = lenMm.roundToInt(),
+        heightMm = heightMm.roundToInt(),
+        meanChordMm = wingChordMm,
+        thicknessPct = estTcPct,
+        sweepDeg = estSweep,
+        planformFillRatio = fillRatio
+    )
+
+    // Store normalized to real meters (centered at origin)
+    val meterTris = centered.map { t ->
+        MeshTri(t.a * 0.001f, t.b * 0.001f, t.c * 0.001f, t.partTag)
     }
 
     return AirframeMesh3D(
-        tris = normTris,
-        sourceLabel = "3D CAD: $displayName",
-        halfSpanM = 0.5f,
-        halfLenM = 0.35f
+        tris = meterTris,
+        sourceLabel = sourceLabel,
+        halfSpanM = (spanMm * 0.0005f),
+        halfLenM = (lenMm * 0.0005f),
+        baseSpanMm = spanMm,
+        baseLenMm = lenMm,
+        baseHeightMm = heightMm,
+        planformFillRatio = fillRatio,
+        extractedAreaM2 = estWingAreaM2,
+        extractedAspectRatio = (spanM * spanM) / estWingAreaM2.coerceAtLeast(0.005),
+        extractedSweepDeg = estSweep,
+        extractedMeanChordMm = wingChordMm,
+        importedMetrics = metrics
     )
 }
 
 private fun scaleImportedMesh(raw: AirframeMesh3D, spec: AirframeSpec): AirframeMesh3D {
-    val spanM = spec.wingspanMm / 1000f
-    val scaled = raw.tris.map { t -> MeshTri(t.a * spanM, t.b * spanM, t.c * spanM, t.partTag) }
+    val sx = (spec.wingspanMm.toFloat() / raw.baseSpanMm.coerceAtLeast(10f)).coerceIn(0.15f, 10f)
+    val sz = (spec.lengthMm.toFloat() / raw.baseLenMm.coerceAtLeast(10f)).coerceIn(0.15f, 10f)
+    val sy = ((sx + sz) * 0.5f).coerceIn(0.15f, 10f)
+    val scaled = raw.tris.map { t ->
+        MeshTri(
+            Vec3f(t.a.x * sx, t.a.y * sy, t.a.z * sz),
+            Vec3f(t.b.x * sx, t.b.y * sy, t.b.z * sz),
+            Vec3f(t.c.x * sx, t.c.y * sy, t.c.z * sz),
+            t.partTag
+        )
+    }
+    val spanM = spec.wingspanMm / 1000.0
+    val chordM = spec.meanChordMm / 1000.0
+    val areaM2 = (spanM * chordM).coerceAtLeast(0.005)
     return raw.copy(
         tris = scaled,
-        halfSpanM = spanM * 0.5f,
-        halfLenM = (spec.lengthMm / 1000f) * 0.5f
+        halfSpanM = (spec.wingspanMm * 0.0005f),
+        halfLenM = (spec.lengthMm * 0.0005f),
+        extractedAreaM2 = areaM2,
+        extractedAspectRatio = (spanM * spanM) / areaM2
     )
 }
 
-private fun parseStlBytes(bytes: ByteArray): List<MeshTri> {
-    if (bytes.size < 84) return emptyList()
+private fun decimateWatertightVertexCluster(
+    rawFloats: FloatArray,
+    minX: Float,
+    minY: Float,
+    minZ: Float,
+    maxExt: Float,
+    targetMaxTris: Int
+): List<MeshTri> {
+    val rawTriCount = rawFloats.size / 9
+    if (rawTriCount <= targetMaxTris) {
+        val out = ArrayList<MeshTri>(rawTriCount)
+        var i = 0
+        while (i < rawFloats.size) {
+            out.add(
+                MeshTri(
+                    Vec3f(rawFloats[i], rawFloats[i + 1], rawFloats[i + 2]),
+                    Vec3f(rawFloats[i + 3], rawFloats[i + 4], rawFloats[i + 5]),
+                    Vec3f(rawFloats[i + 6], rawFloats[i + 7], rawFloats[i + 8])
+                )
+            )
+            i += 9
+        }
+        return out
+    }
+
+    // Try progressively coarser voxel grids until clustered solid mesh fits comfortably under targetMaxTris!
+    val gridLevels = intArrayOf(76, 58, 44, 34, 26, 20)
+    var bestResult: List<MeshTri> = emptyList()
+
+    for (gridN in gridLevels) {
+        val inv = gridN.toFloat() / maxExt.coerceAtLeast(1e-5f)
+        val sumX = HashMap<Long, Float>(4096)
+        val sumY = HashMap<Long, Float>(4096)
+        val sumZ = HashMap<Long, Float>(4096)
+        val cnt = HashMap<Long, Int>(4096)
+
+        val triA = ArrayList<Long>(targetMaxTris * 2)
+        val triB = ArrayList<Long>(targetMaxTris * 2)
+        val triC = ArrayList<Long>(targetMaxTris * 2)
+
+        fun packCell(x: Float, y: Float, z: Float): Long {
+            val ix = ((x - minX) * inv).toInt().coerceIn(0, gridN)
+            val iy = ((y - minY) * inv).toInt().coerceIn(0, gridN)
+            val iz = ((z - minZ) * inv).toInt().coerceIn(0, gridN)
+            return (ix.toLong() shl 24) or (iy.toLong() shl 12) or iz.toLong()
+        }
+
+        fun accum(k: Long, x: Float, y: Float, z: Float) {
+            val c = cnt[k]
+            if (c == null) {
+                sumX[k] = x; sumY[k] = y; sumZ[k] = z; cnt[k] = 1
+            } else {
+                sumX[k] = sumX[k]!! + x
+                sumY[k] = sumY[k]!! + y
+                sumZ[k] = sumZ[k]!! + z
+                cnt[k] = c + 1
+            }
+        }
+
+        var i = 0
+        while (i < rawFloats.size) {
+            val ax = rawFloats[i]; val ay = rawFloats[i + 1]; val az = rawFloats[i + 2]
+            val bx = rawFloats[i + 3]; val by = rawFloats[i + 4]; val bz = rawFloats[i + 5]
+            val cx = rawFloats[i + 6]; val cy = rawFloats[i + 7]; val cz = rawFloats[i + 8]
+
+            val ca = packCell(ax, ay, az)
+            val cb = packCell(bx, by, bz)
+            val cc = packCell(cx, cy, cz)
+            accum(ca, ax, ay, az)
+            accum(cb, bx, by, bz)
+            accum(cc, cx, cy, cz)
+
+            if (ca != cb && cb != cc && cc != ca) {
+                triA.add(ca); triB.add(cb); triC.add(cc)
+            }
+            i += 9
+        }
+
+        val seen = HashSet<String>(triA.size)
+        val clustered = ArrayList<MeshTri>(min(triA.size, targetMaxTris + 500))
+        for (k in triA.indices) {
+            val a = triA[k]; val b = triB[k]; val c = triC[k]
+            // Canonical unordered triplet key to eliminate duplicate co-incident clustered triangles
+            var k0 = a; var k1 = b; var k2 = c
+            if (k0 > k1) { val tmp = k0; k0 = k1; k1 = tmp }
+            if (k1 > k2) { val tmp = k1; k1 = k2; k2 = tmp }
+            if (k0 > k1) { val tmp = k0; k0 = k1; k1 = tmp }
+            val key = "$k0:$k1:$k2"
+            if (!seen.add(key)) continue
+
+            val na = cnt[a]!!.toFloat(); val nb = cnt[b]!!.toFloat(); val nc = cnt[c]!!.toFloat()
+            clustered.add(
+                MeshTri(
+                    Vec3f(sumX[a]!! / na, sumY[a]!! / na, sumZ[a]!! / na),
+                    Vec3f(sumX[b]!! / nb, sumY[b]!! / nb, sumZ[b]!! / nb),
+                    Vec3f(sumX[c]!! / nc, sumY[c]!! / nc, sumZ[c]!! / nc)
+                )
+            )
+        }
+        bestResult = clustered
+        if (clustered.size <= targetMaxTris) break
+    }
+    return bestResult
+}
+
+private fun parseStlFloatArray(bytes: ByteArray): FloatArray {
+    if (bytes.size < 84) return FloatArray(0)
     val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val triCount = bb.getInt(80)
     val expectedBinarySize = 84L + triCount.toLong() * 50L
     val isBinary = triCount > 0 && abs(bytes.size.toLong() - expectedBinarySize) <= 64L
 
-    val maxTris = 1600
     if (isBinary) {
-        val stride = max(1, triCount / maxTris)
-        val result = ArrayList<MeshTri>(min(triCount, maxTris + 16))
-        var i = 0
-        while (i < triCount) {
+        val safeCount = min(triCount, (bytes.size - 84) / 50).coerceAtMost(250_000)
+        val out = FloatArray(safeCount * 9)
+        var oi = 0
+        for (i in 0 until safeCount) {
             val base = 84 + i * 50
-            if (base + 48 > bytes.size) break
-            val ax = bb.getFloat(base + 12); val ay = bb.getFloat(base + 16); val az = bb.getFloat(base + 20)
-            val bx = bb.getFloat(base + 24); val by = bb.getFloat(base + 28); val bz = bb.getFloat(base + 32)
-            val cx = bb.getFloat(base + 36); val cy = bb.getFloat(base + 40); val cz = bb.getFloat(base + 44)
-            result.add(MeshTri(Vec3f(ax, ay, az), Vec3f(bx, by, bz), Vec3f(cx, cy, cz)))
-            i += stride
+            out[oi] = bb.getFloat(base + 12); out[oi + 1] = bb.getFloat(base + 16); out[oi + 2] = bb.getFloat(base + 20)
+            out[oi + 3] = bb.getFloat(base + 24); out[oi + 4] = bb.getFloat(base + 28); out[oi + 5] = bb.getFloat(base + 32)
+            out[oi + 6] = bb.getFloat(base + 36); out[oi + 7] = bb.getFloat(base + 40); out[oi + 8] = bb.getFloat(base + 44)
+            oi += 9
         }
-        return result
+        return out
     }
 
-    // ASCII STL fallback
+    // ASCII STL parser
     val text = bytes.toString(Charsets.UTF_8)
-    val verts = ArrayList<Vec3f>(3000)
+    val coords = ArrayList<Float>(18000)
     for (line in text.lineSequence()) {
         val t = line.trim()
         if (t.startsWith("vertex ")) {
@@ -1526,26 +2001,18 @@ private fun parseStlBytes(bytes: ByteArray): List<MeshTri> {
                 val x = parts[1].toFloatOrNull() ?: continue
                 val y = parts[2].toFloatOrNull() ?: continue
                 val z = parts[3].toFloatOrNull() ?: continue
-                verts.add(Vec3f(x, y, z))
+                coords.add(x); coords.add(y); coords.add(z)
             }
         }
     }
-    val totalTris = verts.size / 3
-    if (totalTris == 0) return emptyList()
-    val stride = max(1, totalTris / maxTris)
-    val result = ArrayList<MeshTri>(min(totalTris, maxTris + 16))
-    var i = 0
-    while (i < totalTris) {
-        result.add(MeshTri(verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]))
-        i += stride
-    }
-    return result
+    val usable = (coords.size / 9) * 9
+    return FloatArray(usable) { coords[it] }
 }
 
-private fun parseObjBytes(bytes: ByteArray): List<MeshTri> {
+private fun parseObjFloatArray(bytes: ByteArray): FloatArray {
     val text = bytes.toString(Charsets.UTF_8)
-    val verts = ArrayList<Vec3f>(2000)
-    val allTris = ArrayList<MeshTri>(2000)
+    val verts = ArrayList<Vec3f>(4000)
+    val coords = ArrayList<Float>(18000)
     for (line in text.lineSequence()) {
         val t = line.trim()
         if (t.startsWith("v ")) {
@@ -1564,14 +2031,15 @@ private fun parseObjBytes(bytes: ByteArray): List<MeshTri> {
                 resolved.takeIf { it in verts.indices }
             }
             for (k in 1 until idxs.size - 1) {
-                allTris.add(MeshTri(verts[idxs[0]], verts[idxs[k]], verts[idxs[k + 1]]))
+                val a = verts[idxs[0]]; val b = verts[idxs[k]]; val c = verts[idxs[k + 1]]
+                coords.add(a.x); coords.add(a.y); coords.add(a.z)
+                coords.add(b.x); coords.add(b.y); coords.add(b.z)
+                coords.add(c.x); coords.add(c.y); coords.add(c.z)
             }
         }
     }
-    val maxTris = 1600
-    if (allTris.size <= maxTris) return allTris
-    val stride = max(1, allTris.size / maxTris)
-    return allTris.filterIndexed { idx, _ -> idx % stride == 0 }
+    val usable = (coords.size / 9) * 9
+    return FloatArray(usable) { coords[it] }
 }
 
 // ======================= PARAMETRIC 3D AIRFRAME GENERATOR =======================
@@ -1583,10 +2051,9 @@ private fun buildParametricAirframeMesh(frameType: FrameType, spec: AirframeSpec
     val lenM = spec.lengthMm / 1000f
     val halfLen = lenM * 0.5f
     val chordM = spec.meanChordMm / 1000f
-    val tc = (spec.thicknessPct / 100.0).toFloat().coerceIn(0.06f, 0.20f)
+    val tc = (spec.thicknessPct / 100.0).toFloat().coerceIn(0.06f, 0.22f)
     val sweepTan = tan(Math.toRadians(spec.sweepDeg)).toFloat()
 
-    // 1. Wing loft (left & right halves, 10 stations each for smooth bending deflection!)
     val stations = 10
     val nacaX = floatArrayOf(0.0f, 0.14f, 0.35f, 0.65f, 1.0f)
     val nacaT = floatArrayOf(0.0f, 0.48f, 0.46f, 0.28f, 0.02f)
@@ -1629,7 +2096,6 @@ private fun buildParametricAirframeMesh(frameType: FrameType, spec: AirframeSpec
         }
     }
 
-    // 2. Fuselage pod (octagonal loft from nose +halfLen to tail -halfLen)
     val fZ = floatArrayOf(halfLen, halfLen * 0.65f, halfLen * 0.15f, -halfLen * 0.45f, -halfLen)
     val fW = floatArrayOf(0.012f, 0.055f, 0.062f, 0.044f, 0.018f).map { it * (spanM / 1.2f) }
     val fH = floatArrayOf(0.012f, 0.048f, 0.056f, 0.040f, 0.018f).map { it * (spanM / 1.2f) }
@@ -1649,10 +2115,8 @@ private fun buildParametricAirframeMesh(frameType: FrameType, spec: AirframeSpec
         }
     }
 
-    // 3. Tail / Winglets per FrameType
     when (frameType) {
         FrameType.FLYING_WING -> {
-            // Vertical tip winglets
             val tipZ = halfLen * 0.48f - halfSpan * sweepTan
             val tipC = chordM * 0.82f
             val tipY = halfSpan * 0.04f
@@ -1677,7 +2141,6 @@ private fun buildParametricAirframeMesh(frameType: FrameType, spec: AirframeSpec
             }
         }
         else -> {
-            // Standard horizontal stabilizer + vertical fin
             val hSpan = halfSpan * 0.38f
             val z0 = -halfLen * 0.74f
             val z1 = -halfLen
@@ -1744,7 +2207,7 @@ private fun DrawScope.drawAirframeLab3D(
     orbitPitchDeg: Float,
     zoomScale: Float
 ) {
-    val refScale = max(mesh.halfSpanM, mesh.halfLenM).coerceAtLeast(0.25f)
+    val refScale = max(mesh.halfSpanM, mesh.halfLenM).coerceAtLeast(0.12f)
     val camDist = (refScale * 3.1f) / zoomScale.coerceIn(0.4f, 3.0f)
     val yawR = Math.toRadians(orbitYawDeg.toDouble()).toFloat()
     val pitchR = Math.toRadians(orbitPitchDeg.toDouble()).toFloat()
@@ -1766,13 +2229,13 @@ private fun DrawScope.drawAirframeLab3D(
     fun project(p: Vec3f): Pair<Offset, Float>? {
         val rel = p - camPos
         val zCam = rel.dot(camFwd)
-        if (zCam <= 0.05f) return null
+        if (zCam <= 0.02f) return null
         val xCam = rel.dot(camRight)
         val yCam = rel.dot(camUp)
         return Pair(Offset(cx + (xCam / zCam) * focal, cy - (yCam / zCam) * focal), zCam)
     }
 
-    // 1. Draw subtle reference CAD floor grid below aircraft
+    // 1. Reference CAD floor grid below aircraft
     val gridY = -refScale * 0.42f
     val gridExtent = refScale * 1.35f
     val gridSteps = 6
@@ -1787,7 +2250,17 @@ private fun DrawScope.drawAirframeLab3D(
         if (a2 != null && b2 != null) drawLine(gridColor, a2.first, b2.first, strokeWidth = 1f)
     }
 
-    // Exaggerate wing bending slightly so user sees structural flex clearly during Stress Test
+    // Draw clear Forward (+Z) Nose Reference Arrow on the floor grid
+    val arrowTail = project(Vec3f(0f, gridY, mesh.halfLenM * 1.02f))
+    val arrowHead = project(Vec3f(0f, gridY, mesh.halfLenM * 1.38f))
+    val arrowLeft = project(Vec3f(-refScale * 0.08f, gridY, mesh.halfLenM * 1.24f))
+    val arrowRight = project(Vec3f(refScale * 0.08f, gridY, mesh.halfLenM * 1.24f))
+    if (arrowTail != null && arrowHead != null) {
+        drawLine(Color(0xCC00E5FF), arrowTail.first, arrowHead.first, strokeWidth = 2.4f, cap = StrokeCap.Round)
+        if (arrowLeft != null) drawLine(Color(0xCC00E5FF), arrowHead.first, arrowLeft.first, strokeWidth = 2.2f, cap = StrokeCap.Round)
+        if (arrowRight != null) drawLine(Color(0xCC00E5FF), arrowHead.first, arrowRight.first, strokeWidth = 2.2f, cap = StrokeCap.Round)
+    }
+
     val visualDeflM = if (viewMode == LabViewMode.STRESS && !isNetImpact) {
         ((stress.tipDeflectionMm / 1000.0).toFloat() * 1.8f).coerceIn(0f, mesh.halfSpanM * 0.35f)
     } else {
@@ -1796,11 +2269,12 @@ private fun DrawScope.drawAirframeLab3D(
 
     fun deformVertex(v: Vec3f): Vec3f {
         if (visualDeflM <= 0.0005f) return v
-        val spanFrac = (abs(v.x) / mesh.halfSpanM.coerceAtLeast(0.1f)).coerceIn(0f, 1.2f)
+        val spanFrac = (abs(v.x) / mesh.halfSpanM.coerceAtLeast(0.08f)).coerceIn(0f, 1.2f)
         return Vec3f(v.x, v.y + visualDeflM * spanFrac * spanFrac, v.z)
     }
 
     val lightDir = Vec3f(0.45f, 0.82f, 0.36f).normalized()
+    val fillLight = Vec3f(-0.4f, 0.3f, -0.7f).normalized()
     val stressRatioRoot = (1.0 / stress.safetyFactor.coerceAtLeast(0.15)).toFloat()
     val projectedTris = ArrayList<ProjectedTri>(mesh.tris.size)
 
@@ -1813,27 +2287,25 @@ private fun DrawScope.drawAirframeLab3D(
         val pc = project(vc) ?: continue
 
         val n = (vb - va).cross(vc - va).normalized()
-        val shade = (0.42f + 0.58f * abs(n.dot(lightDir))).coerceIn(0.30f, 1.0f)
+        val shade = (0.36f + 0.50f * abs(n.dot(lightDir)) + 0.16f * abs(n.dot(fillLight))).coerceIn(0.28f, 1.0f)
         val avgX = (va.x + vb.x + vc.x) / 3f
         val avgY = (va.y + vb.y + vc.y) / 3f
         val avgZ = (va.z + vb.z + vc.z) / 3f
-        val spanFrac = (abs(avgX) / mesh.halfSpanM.coerceAtLeast(0.1f)).coerceIn(0f, 1f)
+        val spanFrac = (abs(avgX) / mesh.halfSpanM.coerceAtLeast(0.08f)).coerceIn(0f, 1f)
 
         val baseColor = when (viewMode) {
             LabViewMode.MODEL -> when (t.partTag) {
-                1 -> Color(0xFFE0E8F0)
+                1 -> Color(0xFFD8E4F0)
                 2 -> Color(0xFFFFB74D)
                 else -> Color(0xFF42A5F5)
             }
 
             LabViewMode.STRESS -> {
                 if (isNetImpact) {
-                    // Highlight nose & leading-edge deceleration impact zone!
-                    val noseProx = ((avgZ / mesh.halfLenM.coerceAtLeast(0.1f)) * 0.5f + 0.5f).coerceIn(0f, 1f)
+                    val noseProx = ((avgZ / mesh.halfLenM.coerceAtLeast(0.08f)) * 0.5f + 0.5f).coerceIn(0f, 1f)
                     val localStress = (stressRatioRoot * noseProx * noseProx * 1.25f)
                     heatColor(localStress)
                 } else {
-                    // Cantilever root bending distribution M(s) ~ (1 - s)^2.15
                     val momentFactor = (1f - spanFrac).pow(2.15f)
                     val localStress = stressRatioRoot * (0.15f + 0.95f * momentFactor)
                     heatColor(localStress)
@@ -1846,10 +2318,8 @@ private fun DrawScope.drawAirframeLab3D(
                 if (aero.isStalled) {
                     lerpColor(Color(0xFFFFA726), Color(0xFFE53935), elliptic)
                 } else if (avgY >= 0f) {
-                    // Upper wing low-pressure suction zone (cool cyan-blue)
                     lerpColor(Color(0xFF4FC3F7), Color(0xFF00E5FF), (liftNorm * elliptic).coerceIn(0f, 1f))
                 } else {
-                    // Lower wing high-pressure zone (warm amber)
                     lerpColor(Color(0xFF81C784), Color(0xFFFFB74D), (liftNorm * elliptic).coerceIn(0f, 1f))
                 }
             }
@@ -1859,9 +2329,9 @@ private fun DrawScope.drawAirframeLab3D(
             red = (baseColor.red * shade).coerceIn(0f, 1f),
             green = (baseColor.green * shade).coerceIn(0f, 1f),
             blue = (baseColor.blue * shade).coerceIn(0f, 1f),
-            alpha = 0.94f
+            alpha = 0.98f
         )
-        val wireCol = if (showWireframe) Color(0xAAFFFFFF) else shaded.copy(alpha = 0.45f)
+        val wireCol = if (showWireframe) Color(0x99FFFFFF) else shaded
         val depth = (pa.second + pb.second + pc.second) / 3f
         projectedTris.add(ProjectedTri(pa.first, pb.first, pc.first, depth, shaded, wireCol))
     }
@@ -1875,20 +2345,20 @@ private fun DrawScope.drawAirframeLab3D(
             close()
         }
         drawPath(path, color = pt.fill)
-        drawPath(path, color = pt.stroke, style = Stroke(width = if (showWireframe) 1.1f else 0.5f))
+        drawPath(path, color = pt.stroke, style = Stroke(width = if (showWireframe) 1.0f else 0.7f))
     }
 
-    // 2. Draw CG Marker (Yellow) & Aerodynamic Center (Cyan) in MODEL mode
+    // 2. Draw CG Marker (Yellow) in MODEL mode
     if (viewMode == LabViewMode.MODEL) {
         val cgShift = ((0.25 - spec.cgMacPct / 100.0) * (spec.meanChordMm / 1000.0)).toFloat()
-        val cgP = project(Vec3f(0f, 0.04f, cgShift))
+        val cgP = project(Vec3f(0f, refScale * 0.08f, cgShift))
         if (cgP != null) {
             drawCircle(Color(0xFFFFEA00), radius = 6.5f, center = cgP.first)
             drawCircle(Color.Black, radius = 6.5f, center = cgP.first, style = Stroke(width = 1.6f))
         }
     }
 
-    // 3. Draw Animated 3D Airflow Streamlines & Wingtip Vortices in AERO mode
+    // 3. Draw Animated 3D Airflow Streamlines & Wingtip Vortices (nose +Z -> tail -Z) in AERO mode
     if (viewMode == LabViewMode.AERO) {
         val aoaRad = Math.toRadians(aoaDeg.toDouble()).toFloat()
         val downwash = (aero.cl * 0.14).toFloat().coerceIn(0f, 0.35f)
@@ -1912,7 +2382,7 @@ private fun DrawScope.drawAirframeLab3D(
             }
         }
 
-        // Trailing Wingtip Vortices (spiral intensity proportional to CL)
+        // Trailing Wingtip Vortices off ±halfSpanM
         val vortexRad = (0.04f + 0.055f * aero.cl.toFloat().coerceIn(0f, 1.4f)) * refScale
         for (side in listOf(-1f, 1f)) {
             val vPts = ArrayList<Offset>(18)

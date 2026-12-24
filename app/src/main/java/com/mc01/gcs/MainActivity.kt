@@ -193,7 +193,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.9 ($packageName)"
+            userAgentValue = "GS/0.9.10 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -295,10 +295,10 @@ private fun GroundStationApp(
     var airframeSpec by remember {
         mutableStateOf(
             AirframeSpec(
-                weightGrams = prefs.getInt(KEY_AF_WEIGHT_G, 1350).coerceIn(150, 15000),
-                wingspanMm = prefs.getInt(KEY_AF_SPAN_MM, 1200).coerceIn(300, 4000),
-                lengthMm = prefs.getInt(KEY_AF_LEN_MM, 780).coerceIn(250, 3000),
-                meanChordMm = prefs.getInt(KEY_AF_CHORD_MM, 240).coerceIn(60, 700),
+                weightGrams = prefs.getInt(KEY_AF_WEIGHT_G, 1350).coerceIn(50, 25000),
+                wingspanMm = prefs.getInt(KEY_AF_SPAN_MM, 1200).coerceIn(150, 5000),
+                lengthMm = prefs.getInt(KEY_AF_LEN_MM, 780).coerceIn(150, 4000),
+                meanChordMm = prefs.getInt(KEY_AF_CHORD_MM, 240).coerceIn(30, 800),
                 thicknessPct = prefs.getFloat(KEY_AF_TC_PCT, 12.0f).toDouble().coerceIn(7.0, 18.0),
                 sweepDeg = prefs.getFloat(KEY_AF_SWEEP_DEG, 18.0f).toDouble().coerceIn(0.0, 48.0),
                 cgMacPct = prefs.getFloat(KEY_AF_CG_PCT, 26.0f).toDouble().coerceIn(18.0, 38.0),
@@ -3256,7 +3256,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.9")
+                            .header("User-Agent", "GS/0.9.10")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3385,7 +3385,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.9")
+                            .header("User-Agent", "GS/0.9.10")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
