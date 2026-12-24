@@ -75,6 +75,7 @@ private enum class SimDetectStage(val label: String) {
     STAGE2_COAST("STAGE2_COAST"),
     GO_AROUND("GO_AROUND"),
     S2_TIMEOUT_RTL("S2_TIMEOUT_RTL"),
+    STALL_CRASH("STALL_CRASH"),
     NET_CAPTURED("NET_CAPTURED")
 }
 
@@ -172,6 +173,12 @@ private data class SimFlightState(
     val livePowerW: Float = 0f,
     val isStallWarning: Boolean = false,
     val isOverGWarning: Boolean = false,
+    val stallActive: Boolean = false,
+    val stallDurationSec: Float = 0f,
+    val stallWingDropSign: Float = 1f,
+    val hadStallOnFinal: Boolean = false,
+    val flightTestFailed: Boolean = false,
+    val flightTestFailureReason: String = "",
     val netImpactVerdict: String = "",
     val ch2Pwm: Int = 1500,
     val ch3Pwm: Int = 1500,
@@ -367,7 +374,13 @@ internal fun Sim3DTab(
             reapproachOutboundPos = null,
             reapproachPhase = "IDLE",
             motorCutActive = false,
-            captureAglM = 0f
+            captureAglM = 0f,
+            stallActive = false,
+            stallDurationSec = 0f,
+            hadStallOnFinal = false,
+            flightTestFailed = false,
+            flightTestFailureReason = "",
+            netImpactVerdict = ""
         )
         if (!isPlaying && simWaypoints.size >= 2) {
             isPlaying = true
@@ -413,6 +426,12 @@ internal fun Sim3DTab(
             reapproachPhase = "IDLE",
             motorCutActive = false,
             captureAglM = 0f,
+            stallActive = false,
+            stallDurationSec = 0f,
+            hadStallOnFinal = false,
+            flightTestFailed = false,
+            flightTestFailureReason = "",
+            netImpactVerdict = "",
             trail = listOf(spawnPos)
         )
         if (!isPlaying) isPlaying = true
@@ -639,7 +658,7 @@ internal fun Sim3DTab(
                 )
             }
 
-            if (cur.detectStage == SimDetectStage.NET_CAPTURED) {
+            if (cur.detectStage == SimDetectStage.NET_CAPTURED || cur.detectStage == SimDetectStage.STALL_CRASH) {
                 isPlaying = false
                 break
             }
@@ -815,7 +834,7 @@ internal fun Sim3DTab(
                         }
                     }
 
-                    SimDetectStage.STAGE1_NAV, SimDetectStage.GO_AROUND, SimDetectStage.S2_TIMEOUT_RTL, SimDetectStage.NET_CAPTURED -> Unit
+                    SimDetectStage.STAGE1_NAV, SimDetectStage.GO_AROUND, SimDetectStage.S2_TIMEOUT_RTL, SimDetectStage.STALL_CRASH, SimDetectStage.NET_CAPTURED -> Unit
                 }
             }
 
@@ -885,7 +904,7 @@ internal fun Sim3DTab(
 
                 SimDetectStage.S2_TIMEOUT_RTL -> wps.first().pos
 
-                SimDetectStage.STAGE1_NAV, SimDetectStage.NET_CAPTURED -> wpTarget.pos
+                SimDetectStage.STAGE1_NAV, SimDetectStage.STALL_CRASH, SimDetectStage.NET_CAPTURED -> wpTarget.pos
             }
 
             val dx = steerTargetPos.x - cur.pos.x
@@ -944,6 +963,35 @@ internal fun Sim3DTab(
             val turbRoll = (sin((simT * 5.3f).toDouble()) * 0.6 + sin((simT * 9.1f).toDouble()) * 0.4).toFloat() * 0.14f * turbIntensity * dampingFactor * wlGustFactor
             val turbPitch = (sin((simT * 4.1f + 1.3f).toDouble()) * 0.65 + cos((simT * 7.7f).toDouble()) * 0.35).toFloat() * 0.08f * turbIntensity * dampingFactor * wlGustFactor
 
+            // Evaluate aerodynamic stall condition BEFORE control surface mixing so stalling breaks control authority!
+            val baseStallSpeedMs = testedAf?.stallSpeedMs ?: if (latestFrame.isMultirotor) 0.0 else 9.0
+            val prevBankNz = if (latestFrame.isMultirotor) 1.0 else (1.0 / cos(cur.rollRad.toDouble()).coerceAtLeast(0.25)).coerceIn(1.0, 4.5)
+            val stallSpeedEntry = baseStallSpeedMs * sqrt(prevBankNz)
+            val nextStallActive = if (!latestFrame.isMultirotor && baseStallSpeedMs > 0.0) {
+                if (!cur.stallActive) {
+                    effAirspeed.toDouble() < stallSpeedEntry
+                } else {
+                    // Hysteresis: must recover airspeed cleanly above 1.08x 1G Vstall to break out of stall
+                    effAirspeed.toDouble() < baseStallSpeedMs * 1.08
+                }
+            } else {
+                false
+            }
+            val nextWingDropSign = if (nextStallActive && !cur.stallActive) {
+                // Pick wing-drop direction from current bank or slight crosswind bias
+                when {
+                    abs(cur.rollRad) > 0.06f -> if (cur.rollRad >= 0f) 1f else -1f
+                    legWind.crosswindKmh >= 0.0 -> 1f
+                    else -> -1f
+                }
+            } else {
+                cur.stallWingDropSign
+            }
+            val nextStallDuration = if (nextStallActive) cur.stallDurationSec + dt else 0f
+            var nextHadStallOnFinal = cur.hadStallOnFinal || (nextStallActive && nextStage == SimDetectStage.STAGE2_FRONT)
+            var nextFlightTestFailed = cur.flightTestFailed
+            var nextFailureReason = cur.flightTestFailureReason
+
             val newRoll: Float
             val newPitch: Float
             val newHeading: Float
@@ -965,8 +1013,32 @@ internal fun Sim3DTab(
                 vx = (dx / horizDist) * cruise + windVx * driftFactor
                 vz = (dz / horizDist) * cruise + windVz * driftFactor
                 vy = (altErr * 0.6f).coerceIn(-5f, 5f)
+            } else if (nextStallActive) {
+                // REALISTIC STALL BREAK: wing drops violently, roll control authority collapses, nose drops, aircraft spins down!
+                val stallDeficit = ((stallSpeedEntry - effAirspeed.toDouble()) / stallSpeedEntry.coerceAtLeast(1.0)).coerceIn(0.0, 1.0).toFloat()
+                val stallSev = (0.35f + stallDeficit * 2.2f + nextStallDuration * 0.42f).coerceIn(0.35f, 1.0f)
+
+                // Residual aileron/elevon authority drops to ~10% and is overwhelmed by uncommanded wing-drop torque + buffet
+                val buffetRoll = (sin((simT * 19.0f).toDouble()) * 0.11 + cos((simT * 29.0f).toDouble()) * 0.06).toFloat()
+                val residualRollCmd = (headingErr * 0.18f).coerceIn(-0.15f, 0.15f)
+                val uncommandedWingDrop = nextWingDropSign * (0.95f + 0.45f * stallSev) + buffetRoll + residualRollCmd
+                newRoll = (cur.rollRad + (uncommandedWingDrop - cur.rollRad) * min(1f, dt * (2.6f + 2.0f * stallSev))).coerceIn(-1.45f, 1.45f)
+
+                // Uncommanded spin yaw departs heading off the mission path
+                val spinYawRate = nextWingDropSign * (1.15f + 0.85f * stallSev)
+                newHeading = wrapPi(cur.headingRad + spinYawRate * dt)
+
+                // Nose drops sharply (-30 deg to -47 deg), overriding altitude hold!
+                val noseDropPitch = -(0.52f + 0.30f * stallSev) + (sin((simT * 15.0f).toDouble()) * 0.05).toFloat()
+                newPitch = (cur.pitchRad + (noseDropPitch - cur.pitchRad) * min(1f, dt * 3.8f)).coerceIn(-0.92f, 0.25f)
+
+                // Forward airspeed decays in stall while vertical sink accelerates steeply
+                val stalledHorizSpd = effAirspeed * (0.76f - 0.14f * stallSev)
+                vx = stalledHorizSpd * cos(newPitch) * sin(newHeading) + windVx
+                vz = stalledHorizSpd * cos(newPitch) * cos(newHeading) + windVz
+                vy = (effAirspeed * sin(newPitch) - (3.5f + 5.5f * stallSev)).coerceIn(-22.0f, -4.2f)
             } else {
-                // Slightly crisper bank authority when tracking or executing teardrop re-approach
+                // Normal attached airflow: crisp fixed-wing control authority
                 val maxBank = if (nextStage == SimDetectStage.STAGE2_FRONT || nextStage == SimDetectStage.DOWN_REAPPROACH) 0.80f else 0.72f
                 val rollGain = when {
                     nextStage == SimDetectStage.STAGE2_FRONT -> 1.85f
@@ -998,34 +1070,30 @@ internal fun Sim3DTab(
                 val airVz = effAirspeed * cos(newPitch) * cos(newHeading)
                 vx = airVx + windVx
                 vz = airVz + windVz
-                // Apply realistic stall sink if airspeed falls below bank-adjusted Vstall, and realistic L/D glide sink when motor is cut
-                val bankNz = (1.0 / cos(newRoll.toDouble()).coerceAtLeast(0.25)).coerceIn(1.0, 4.5)
-                val stallThresh = if (testedAf != null) testedAf.stallSpeedMs * sqrt(bankNz) else 0.0
-                val stallSinkMs = if (testedAf != null && effAirspeed.toDouble() < stallThresh) {
-                    -((stallThresh - effAirspeed.toDouble()) * 0.85).toFloat().coerceAtMost(5.5f)
-                } else {
-                    0f
-                }
                 val motorCutGlideCap = if (testedAf != null && nextMotorCut) {
                     -(effAirspeed / testedAf.ldRatio.toFloat().coerceIn(3.5f, 18.0f))
                 } else {
                     Float.POSITIVE_INFINITY
                 }
-                vy = min(effAirspeed * sin(newPitch) + stallSinkMs, motorCutGlideCap)
+                vy = min(effAirspeed * sin(newPitch), motorCutGlideCap)
             }
 
-            // Compute live Flight-Test Structural & Aero Telemetry for the tested airframe
-            val bankLoadG = if (latestFrame.isMultirotor) 1.0f else (1.0 / cos(newRoll.toDouble()).coerceAtLeast(0.20)).toFloat().coerceIn(1.0f, 6.0f)
+            // Compute live Flight-Test Structural & Aero Telemetry
+            val bankLoadG = when {
+                latestFrame.isMultirotor -> 1.0f
+                nextStallActive -> 0.55f // Unloaded wing during stall break
+                else -> (1.0 / cos(newRoll.toDouble()).coerceAtLeast(0.20)).toFloat().coerceIn(1.0f, 6.0f)
+            }
             val pitchRateG = ((newPitch - cur.pitchRad) / dt.coerceAtLeast(0.01f)) * (effAirspeed / 9.81f) * 0.35f
-            val liveLoadG = (bankLoadG + pitchRateG).coerceIn(0.4f, 9.5f)
+            val liveLoadG = (bankLoadG + pitchRateG).coerceIn(0.2f, 9.5f)
             val peakLoadG = max(cur.peakLoadG, liveLoadG)
             val liveSf = if (testedAf != null) {
                 (testedAf.maxSafeG / liveLoadG.toDouble().coerceAtLeast(0.5)).toFloat().coerceIn(0.1f, 25f)
             } else {
                 9.9f
             }
-            val stallSpeedBank = if (testedAf != null) testedAf.stallSpeedMs * sqrt(bankLoadG.toDouble()) else 0.0
-            val isStallWarn = !latestFrame.isMultirotor && testedAf != null && effAirspeed.toDouble() < stallSpeedBank * 1.06
+            val stallSpeedBank = baseStallSpeedMs * sqrt(bankLoadG.toDouble().coerceAtLeast(1.0))
+            val isStallWarn = nextStallActive || (!latestFrame.isMultirotor && baseStallSpeedMs > 0.0 && effAirspeed.toDouble() < stallSpeedBank * 1.06)
             val isOverGWarn = testedAf != null && liveSf < 1.0f
             val livePowerW = if (nextMotorCut) {
                 0f
@@ -1041,20 +1109,33 @@ internal fun Sim3DTab(
 
             val nextX = cur.pos.x + vx * dt
             val nextZ = cur.pos.z + vz * dt
-            val floorAgl = if (nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE) {
-                0.25f
-            } else {
-                12f
+            // Remove artificial 12m safety floor during active stall so plane genuinely crashes into terrain!
+            val floorAgl = when {
+                nextStallActive -> 0.0f
+                nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE -> 0.25f
+                else -> 12f
             }
             val nextY = (cur.pos.y + vy * dt).coerceAtLeast(planeGroundY + floorAgl)
             var nextPos = Vec3(nextX, nextY, nextZ)
+
+            // Detect Ground Impact from Stall -> FAIL THE FLIGHT TEST IMMEDIATELY!
+            if (nextStallActive && nextY <= planeGroundY + 0.45f) {
+                nextPos = Vec3(nextX, planeGroundY + 0.4f, nextZ)
+                nextStage = SimDetectStage.STALL_CRASH
+                nextMotorCut = true
+                nextFlightTestFailed = true
+                nextFailureReason = "STALL CRASH • AIR ${fmt(effAirspeed.toDouble(), 1)} < VSTALL ${fmt(stallSpeedEntry, 1)} m/s"
+                nextNetImpactVerdict = "FAIL — $nextFailureReason"
+                isPlaying = false
+                onStatus("FLIGHT TEST FAILED: $nextFailureReason")
+            }
             val actualTrackRad = atan2(vx, vz)
             val actualGroundSpeed = hypot(vx.toDouble(), vz.toDouble()).toFloat()
 
             var nextTargetIdx = targetIdx
             val newDistWp = hypot((wpTarget.pos.x - nextX).toDouble(), (wpTarget.pos.z - nextZ).toDouble()).toFloat()
             val captureRadius = if (latestFrame.isMultirotor) 14f else 24f
-            if (nextStage == SimDetectStage.STAGE1_NAV && newDistWp < captureRadius) {
+            if (!nextStallActive && nextStage == SimDetectStage.STAGE1_NAV && newDistWp < captureRadius) {
                 if (wpTarget.action == "STAGE2_HANDOFF") {
                     // Reached S2 Handoff -> HOLD & LOITER above S2 scanning both cameras (do NOT return home!)
                     nextS2HandoffReached = true
@@ -1111,7 +1192,12 @@ internal fun Sim3DTab(
                                 nextMotorCut = true
                                 nextCaptureAgl = hitAgl
                                 isPlaying = false
-                                if (testedAf != null) {
+                                if (nextStallActive || nextHadStallOnFinal) {
+                                    nextFlightTestFailed = true
+                                    nextFailureReason = "STALLED ON FINAL (AIR ${fmt(effAirspeed.toDouble(), 1)} < VSTALL ${fmt(stallSpeedEntry, 1)} m/s)"
+                                    nextNetImpactVerdict = "FAIL — STALLED ON APPROACH"
+                                    onStatus("FLIGHT TEST FAILED: $nextFailureReason")
+                                } else if (testedAf != null) {
                                     val netStress = computeAirframeStress(
                                         spec = testedAf.spec,
                                         loadG = 1.0,
@@ -1119,6 +1205,10 @@ internal fun Sim3DTab(
                                         approachSpeedMs = actualGroundSpeed.toDouble(),
                                         netStopDistM = testedAf.netStopDistM
                                     )
+                                    if (netStress.statusLabel == "FAIL") {
+                                        nextFlightTestFailed = true
+                                        nextFailureReason = "NET IMPACT FAIL (SF ${fmt(netStress.safetyFactor, 2)} @ ${fmt(netStress.netImpactG, 1)}G)"
+                                    }
                                     nextNetImpactVerdict = "${netStress.statusLabel} SF ${fmt(netStress.safetyFactor, 2)} (${fmt(netStress.netImpactG, 1)}G • ${fmt(netStress.netImpactForceN, 0)}N)"
                                     onStatus("NET CAPTURED @ ${fmt(hitAgl.toDouble(), 2)}m — Frame $nextNetImpactVerdict")
                                 } else {
@@ -1235,6 +1325,12 @@ internal fun Sim3DTab(
                 livePowerW = livePowerW,
                 isStallWarning = isStallWarn,
                 isOverGWarning = isOverGWarn,
+                stallActive = nextStallActive,
+                stallDurationSec = nextStallDuration,
+                stallWingDropSign = nextWingDropSign,
+                hadStallOnFinal = nextHadStallOnFinal,
+                flightTestFailed = nextFlightTestFailed,
+                flightTestFailureReason = nextFailureReason,
                 netImpactVerdict = nextNetImpactVerdict,
                 ch2Pwm = ch2,
                 ch3Pwm = ch3,
@@ -1519,25 +1615,30 @@ internal fun Sim3DTab(
                         }
                     }
 
-                    // Bottom-Right Live S1/S2 Gate & Dual-Cam Detection Badge
+                    // Bottom-Right Live Flight Test / S1-S2 State Badge
                     val hasS2Wp = simWaypoints.any { it.action == "STAGE2_HANDOFF" }
-                    if (virtualTarget.enabled || hasS2Wp) {
-                        val badgeColor = when (flight.detectStage) {
-                            SimDetectStage.STAGE1_NAV -> Color(0xD4102840)
-                            SimDetectStage.NET_CAPTURED -> Color(0xEB2E7D32)
-                            SimDetectStage.GO_AROUND -> Color(0xEBAD1457)
-                            SimDetectStage.S2_TIMEOUT_RTL -> Color(0xEB455A64)
-                            SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) Color(0xEBC62828) else Color(0xE6BF360C)
-                            SimDetectStage.DOWN_REAPPROACH -> Color(0xE67B1FA2)
-                            SimDetectStage.STAGE2_COAST -> Color(0xE6E65100)
-                            SimDetectStage.DUAL_SCAN -> Color(0xD4004D40)
+                    if (virtualTarget.enabled || hasS2Wp || flight.stallActive || flight.flightTestFailed || flight.detectStage == SimDetectStage.STALL_CRASH) {
+                        val badgeColor = when {
+                            flight.detectStage == SimDetectStage.STALL_CRASH || flight.flightTestFailed -> Color(0xF0B71C1C)
+                            flight.stallActive -> Color(0xF0D32F2F)
+                            flight.detectStage == SimDetectStage.STAGE1_NAV -> Color(0xD4102840)
+                            flight.detectStage == SimDetectStage.NET_CAPTURED -> Color(0xEB2E7D32)
+                            flight.detectStage == SimDetectStage.GO_AROUND -> Color(0xEBAD1457)
+                            flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL -> Color(0xEB455A64)
+                            flight.detectStage == SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) Color(0xEBC62828) else Color(0xE6BF360C)
+                            flight.detectStage == SimDetectStage.DOWN_REAPPROACH -> Color(0xE67B1FA2)
+                            flight.detectStage == SimDetectStage.STAGE2_COAST -> Color(0xE6E65100)
+                            else -> Color(0xD4004D40)
                         }
-                        val titleLine = when (flight.detectStage) {
-                            SimDetectStage.STAGE1_NAV -> {
+                        val titleLine = when {
+                            flight.detectStage == SimDetectStage.STALL_CRASH -> "FLIGHT TEST FAILED • STALL CRASH"
+                            flight.stallActive -> "STALL BREAK • WING DROP / NOSE DOWN"
+                            flight.detectStage == SimDetectStage.NET_CAPTURED && flight.flightTestFailed -> "FLIGHT TEST FAILED • NET CAPTURE"
+                            flight.detectStage == SimDetectStage.STAGE1_NAV -> {
                                 val distTxt = if (flight.distToS2HandoffM >= 0f) "${flight.distToS2HandoffM.roundToInt()}m to S2" else "No S2 WP"
                                 "STAGE1_NAV • $distTxt"
                             }
-                            SimDetectStage.DUAL_SCAN -> {
+                            flight.detectStage == SimDetectStage.DUAL_SCAN -> {
                                 val timerTxt = if (approachConfig.searchTimeoutSec > 0) {
                                     "${flight.s2LoiterElapsedSec.roundToInt()}/${approachConfig.searchTimeoutSec}s"
                                 } else {
@@ -1545,9 +1646,9 @@ internal fun Sim3DTab(
                                 }
                                 "S2 LOITER & SCAN • $timerTxt"
                             }
-                            SimDetectStage.S2_TIMEOUT_RTL -> "S2 TIMEOUT • RETURNING HOME"
-                            SimDetectStage.DOWN_REAPPROACH -> "DOWN_REAPPROACH [${flight.reapproachPhase}] • ${flight.distToVirtualTargetM.roundToInt()}m"
-                            SimDetectStage.NET_CAPTURED -> "NET_CAPTURED @ ${fmt(flight.captureAglM.toDouble(), 1)}m"
+                            flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL -> "S2 TIMEOUT • RETURNING HOME"
+                            flight.detectStage == SimDetectStage.DOWN_REAPPROACH -> "DOWN_REAPPROACH [${flight.reapproachPhase}] • ${flight.distToVirtualTargetM.roundToInt()}m"
+                            flight.detectStage == SimDetectStage.NET_CAPTURED -> "NET_CAPTURED @ ${fmt(flight.captureAglM.toDouble(), 1)}m"
                             else -> {
                                 val cutTxt = if (flight.motorCutActive) " [MOTOR CUT]" else ""
                                 val tgtTxt = if (virtualTarget.enabled) " • ${flight.distToVirtualTargetM.roundToInt()}m" else " • Scanning"
@@ -1571,6 +1672,12 @@ internal fun Sim3DTab(
                                     fontWeight = FontWeight.Bold
                                 )
                                 val subLine = when {
+                                    flight.detectStage == SimDetectStage.STALL_CRASH ->
+                                        flight.flightTestFailureReason.ifEmpty { "Airframe stalled and impacted terrain" }
+                                    flight.stallActive ->
+                                        "Loss of roll control! Increase airspeed or scale up wing area"
+                                    flight.detectStage == SimDetectStage.NET_CAPTURED && flight.flightTestFailed ->
+                                        flight.flightTestFailureReason.ifEmpty { flight.netImpactVerdict }
                                     flight.detectStage == SimDetectStage.STAGE1_NAV ->
                                         "Front & Down S2: STANDBY (Starts after S2 Handoff)"
                                     flight.detectStage == SimDetectStage.DUAL_SCAN ->
@@ -1642,6 +1749,9 @@ internal fun Sim3DTab(
                     Button(
                         onClick = {
                             if (simWaypoints.size >= 2) {
+                                if (!isPlaying && (flight.detectStage == SimDetectStage.STALL_CRASH || flight.detectStage == SimDetectStage.NET_CAPTURED)) {
+                                    resetFlightToStart(simWaypoints)
+                                }
                                 isPlaying = !isPlaying
                                 onStatus(if (isPlaying) "3D Simulation running (${frameType.displayName})" else "3D Simulation paused")
                             }
@@ -1830,6 +1940,7 @@ internal fun Sim3DTab(
                                             SimDetectStage.STAGE2_FRONT -> Color(0xFFFF7043)
                                             SimDetectStage.DOWN_REAPPROACH -> Color(0xFFCE93D8)
                                             SimDetectStage.STAGE2_COAST -> Color(0xFFFFB74D)
+                                            SimDetectStage.STALL_CRASH -> Color(0xFFFF5252)
                                             SimDetectStage.S2_TIMEOUT_RTL -> Color(0xFFB0BEC5)
                                             SimDetectStage.DUAL_SCAN -> Color(0xFF80DEEA)
                                         }
@@ -1871,6 +1982,7 @@ internal fun Sim3DTab(
                                         }
                                         SimDetectStage.DOWN_REAPPROACH -> "TEARDROP RE-APPROACH (${flight.reapproachPhase} @ ${approachConfig.handoffAltM}m)"
                                         SimDetectStage.STAGE2_COAST -> "GRACE COAST (Hold Heading 1.5s)"
+                                        SimDetectStage.STALL_CRASH -> "FLIGHT TEST FAILED: ${flight.flightTestFailureReason}"
                                         SimDetectStage.S2_TIMEOUT_RTL -> "TIMEOUT RTL: Returning Home to WP0"
                                         SimDetectStage.DUAL_SCAN -> "LOITERING ABOVE S2 (R=${approachConfig.loiterRadiusM}m • ${flight.s2LoiterElapsedSec.roundToInt()}s)"
                                     }
@@ -2136,10 +2248,10 @@ internal fun Sim3DTab(
                                     Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(
-                                                text = "TESTED AIRFRAME ACTIVE",
+                                                text = if (flight.flightTestFailed) "FLIGHT TEST FAILED" else "TESTED AIRFRAME ACTIVE",
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 10.sp,
-                                                color = Color(0xFF69F0AE),
+                                                color = if (flight.flightTestFailed) Color(0xFFFF5252) else Color(0xFF69F0AE),
                                                 modifier = Modifier.weight(1f)
                                             )
                                             TextButton(
@@ -3101,6 +3213,20 @@ private fun DrawScope.drawSim3DScene(
     // 7. Draw Ground Shadow & Crab Heading Vector
     val shadowP = project(Vec3(flight.pos.x, scaledGroundY(planeGround), flight.pos.z))
     val planeCenterP = project(planeVisPos)
+    if (flight.detectStage == SimDetectStage.STALL_CRASH) {
+        val crashY = scaledGroundY(planeGround) + 1.2f
+        val crashRing = (0 until 14).map { k ->
+            val a = k * (2f * PI.toFloat() / 14f)
+            Vec3(flight.pos.x + cos(a) * 14f, crashY, flight.pos.z + sin(a) * 14f)
+        }
+        drawPoly3D(crashRing, Color(0x55FF1744), Color(0xFFFF5252), strokeW = 2.6f)
+        val x1 = project(Vec3(flight.pos.x - 10f, crashY + 0.5f, flight.pos.z - 10f))
+        val x2 = project(Vec3(flight.pos.x + 10f, crashY + 0.5f, flight.pos.z + 10f))
+        val x3 = project(Vec3(flight.pos.x - 10f, crashY + 0.5f, flight.pos.z + 10f))
+        val x4 = project(Vec3(flight.pos.x + 10f, crashY + 0.5f, flight.pos.z - 10f))
+        if (x1 != null && x2 != null) drawLine(Color(0xFFFF5252), Offset(x1.x, x1.y), Offset(x2.x, x2.y), strokeWidth = 3.0f)
+        if (x3 != null && x4 != null) drawLine(Color(0xFFFF5252), Offset(x3.x, x3.y), Offset(x4.x, x4.y), strokeWidth = 3.0f)
+    }
     if (shadowP != null && planeCenterP != null) {
         drawLine(Color(0x88FFFFFF), Offset(shadowP.x, shadowP.y), Offset(planeCenterP.x, planeCenterP.y), strokeWidth = 1.6f)
         drawCircle(Color(0xBB000000), radius = 7.5f, center = Offset(shadowP.x, shadowP.y))
@@ -3169,9 +3295,9 @@ private fun DrawScope.drawSim3DScene(
             val n = (wb - wa).cross(wc - wa).normalized()
             val shade = (0.38f + 0.62f * abs(n.dot(lightDir))).coerceIn(0.30f, 1.0f)
             val baseCol = when {
-                flight.isOverGWarning -> Color(0xFFEF5350)
+                flight.detectStage == SimDetectStage.STALL_CRASH || flight.stallActive || flight.isOverGWarning -> Color(0xFFEF5350)
                 flight.isStallWarning -> Color(0xFFFFA726)
-                flight.detectStage == SimDetectStage.NET_CAPTURED -> Color(0xFF66BB6A)
+                flight.detectStage == SimDetectStage.NET_CAPTURED -> if (flight.flightTestFailed) Color(0xFFEF5350) else Color(0xFF66BB6A)
                 tri.partTag == 1 -> Color(0xFFECEFF1)
                 tri.partTag == 2 -> Color(0xFFFFB74D)
                 else -> Color(0xFF42A5F5)
@@ -3256,8 +3382,13 @@ private fun DrawScope.drawSim3DScene(
         localToWorld(8.5f, 0.3f, -3.0f),
         localToWorld(0.9f, 0f, -1.8f)
     )
-    drawPoly3D(leftWing, Color(0xEE42A5F5), Color.White)
-    drawPoly3D(rightWing, Color(0xEE42A5F5), Color.White)
+    val wingFillColor = when {
+        flight.detectStage == SimDetectStage.STALL_CRASH || flight.stallActive -> Color(0xEEEF5350)
+        flight.isStallWarning -> Color(0xEEFFA726)
+        else -> Color(0xEE42A5F5)
+    }
+    drawPoly3D(leftWing, wingFillColor, Color.White)
+    drawPoly3D(rightWing, wingFillColor, Color.White)
 
     if (showWingFlaps) {
         val flapDrop = -(abs(flight.ch5Pwm - 1500f) / 400f).coerceIn(0f, 1f) * 1.4f
