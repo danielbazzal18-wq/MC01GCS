@@ -679,7 +679,7 @@ internal fun AirframeLabTab(
                                 assemblyAlignment = align
                             )
                         )
-                        syncSpecFromAssemblyParts(combined, "Assembled ${combined.size} part(s)")
+                        val totTris = combined.sumOf { it.rawTriCount }; syncSpecFromAssemblyParts(combined, "Loaded ${combined.size} part(s) (${totTris} tris)")
                         if (combined.size > 1) {
                             rightSubTab = 1 // Jump straight to Parts workshop so user can inspect & bind moving parts!
                         }
@@ -1739,14 +1739,41 @@ internal fun AirframeLabTab(
                                         )
                                         OutlinedButton(
                                             onClick = {
+                                                isProcessingCad = true
+                                                processingLabel = "Splitting ${selectedPart.name} into separate shells..."
+                                                Thread {
+                                                    val split = runCatching { splitPartByConnectedIslands(selectedPart) }.getOrElse { listOf(selectedPart) }
+                                                    mainHandler.post {
+                                                        isProcessingCad = false
+                                                        if (split.size > 1) {
+                                                            val nextList = assemblyParts.flatMap { if (it.id == selectedPart.id) split else listOf(it) }
+                                                            onCadLabStateChange(
+                                                                cadLabState.copy(
+                                                                    topPicName = "${nextList.size} CAD parts split",
+                                                                    assemblyParts = nextList,
+                                                                    selectedPartId = split.first().id
+                                                                )
+                                                            )
+                                                            onStatus("Split ${selectedPart.name} into ${split.size} separate editable parts!")
+                                                        } else {
+                                                            onStatus("${selectedPart.name} is already a single connected solid shell")
+                                                        }
+                                                    }
+                                                }.start()
+                                            },
+                                            modifier = Modifier.height(24.dp),
+                                            contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp)
+                                        ) { Text("Split", fontSize = 9.sp) }
+                                        OutlinedButton(
+                                            onClick = {
                                                 val mirrored = mirrorAssemblyPartX(selectedPart)
                                                 val nextList = assemblyParts + mirrored
                                                 onCadLabStateChange(cadLabState.copy(assemblyParts = nextList, selectedPartId = mirrored.id))
                                                 onStatus("Mirrored ${selectedPart.name} → ${mirrored.name} (L↔R)")
                                             },
                                             modifier = Modifier.height(24.dp),
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                        ) { Text("Mirror L↔R", fontSize = 9.sp) }
+                                            contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp)
+                                        ) { Text("Mirror", fontSize = 9.sp) }
                                         IconButton(
                                             onClick = {
                                                 val rem = assemblyParts.filterNot { it.id == selectedPart.id }

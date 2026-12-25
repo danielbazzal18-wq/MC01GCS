@@ -360,181 +360,286 @@ private fun splitWhitespaceTokens(line: String, startIdx: Int, out: MutableList<
     }
 }
 
-private fun parseObjVertexIndex(tok: String, vertCount: Int): Int {
+private fun parseObjVertexIndex(tok: String, vertsSeenSoFar: Int, totalVerts: Int): Int {
     val slash = tok.indexOf('/')
     val numStr = if (slash >= 0) tok.substring(0, slash) else tok
     val rawIdx = numStr.toIntOrNull() ?: return -1
-    val resolved = if (rawIdx < 0) vertCount + rawIdx else rawIdx - 1
-    return if (resolved in 0 until vertCount) resolved else -1
+    val resolved = if (rawIdx < 0) vertsSeenSoFar + rawIdx else rawIdx - 1
+    return if (resolved in 0 until totalVerts) resolved else -1
+}
+
+private fun isGenericObjGroupName(name: String): Boolean {
+    val l = name.lowercase().trim()
+    return l.isEmpty() || l == "default" || l == "off" || l == "(null)" || l == "none" || l == "null"
+}
+
+private fun objPrefixKey(name: String): String {
+    val clean = name.trim()
+    if (clean.isEmpty()) return "Part"
+    val cut = clean.substringBefore(":").substringBefore(".").substringBefore("_").substringBefore("-")
+    return if (cut.length >= 2) cut else clean.take(12)
 }
 
 private data class ObjParseResult(
     val groups: List<Pair<String, FloatArray>>,
     val vertCount: Int,
-    val faceLines: Int
+    val faceLines: Int,
+    val totalTrisRead: Int
 )
 
+private fun streamObjLines(
+    context: Context,
+    uri: Uri,
+    charset: Charset,
+    bomSkip: Int,
+    onLine: (String) -> Unit
+) {
+    context.contentResolver.openInputStream(uri)?.use { rawIn ->
+        val bis = BufferedInputStream(rawIn, 65536)
+        if (bomSkip > 0) bis.skip(bomSkip.toLong())
+        BufferedReader(InputStreamReader(bis, charset), 65536).use { reader ->
+            val pending = StringBuilder()
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                val trimmedEnd = rawLine.trimEnd()
+                if (trimmedEnd.endsWith('\\')) {
+                    pending.append(trimmedEnd, 0, trimmedEnd.length - 1).append(' ')
+                    continue
+                }
+                val fullLine = if (pending.isNotEmpty()) {
+                    pending.append(trimmedEnd)
+                    val s = pending.toString()
+                    pending.setLength(0)
+                    s
+                } else {
+                    trimmedEnd
+                }
+                onLine(fullLine)
+            }
+        }
+    }
+}
+
 private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String): ObjParseResult? {
-    // Detect encoding from the first 512 bytes
     val probe = ByteArray(512)
     val probeLen = context.contentResolver.openInputStream(uri)?.use { it.read(probe) } ?: return null
     if (probeLen <= 0) return null
     val (charset, bomSkip) = detectTextCharset(probe, probeLen)
 
-    fun runPass(preloadedVerts: FloatArray?): ObjParseResult {
-        val vx = PrimitiveFloatBuffer(8192)
-        val vy = PrimitiveFloatBuffer(8192)
-        val vz = PrimitiveFloatBuffer(8192)
-        val preVertCount = (preloadedVerts?.size ?: 0) / 3
+    // ===== PASS 1: Stream ALL vertices & count exact triangles per o / g / usemtl across the ENTIRE file =====
+    val vx = PrimitiveFloatBuffer(16384)
+    val vy = PrimitiveFloatBuffer(16384)
+    val vz = PrimitiveFloatBuffer(16384)
+    val tokens = ArrayList<String>(16)
 
-        val groupOrder = ArrayList<String>(8)
-        val groupMap = LinkedHashMap<String, PrimitiveFloatBuffer>(8)
-        var currentGroup = baseName
-        var currentBuf: PrimitiveFloatBuffer? = null
-        var faceLines = 0
-        var totalTris = 0
-        val maxTotalTris = 320_000
-        val tokens = ArrayList<String>(16)
+    val oCounts = LinkedHashMap<String, Int>(16)
+    val gCounts = LinkedHashMap<String, Int>(16)
+    val mCounts = LinkedHashMap<String, Int>(16)
+    var curO = ""
+    var curG = ""
+    var curM = ""
+    var faceLines = 0
+    var totalEstTris = 0
 
-        fun getOrCreateBuf(gName: String): PrimitiveFloatBuffer {
-            return groupMap.getOrPut(gName) {
-                groupOrder.add(gName)
-                PrimitiveFloatBuffer(4096)
-            }
-        }
+    streamObjLines(context, uri, charset, bomSkip) { fullLine ->
+        var p = 0
+        val len = fullLine.length
+        while (p < len && (fullLine[p] <= ' ' || fullLine[p] == '\uFEFF')) p++
+        if (p >= len || fullLine[p] == '#') return@streamObjLines
 
-        context.contentResolver.openInputStream(uri)?.use { rawIn ->
-            val bis = BufferedInputStream(rawIn, 32768)
-            if (bomSkip > 0) bis.skip(bomSkip.toLong())
-            BufferedReader(InputStreamReader(bis, charset), 32768).use { reader ->
-                var pending = StringBuilder()
-                while (true) {
-                    val rawLine = reader.readLine() ?: break
-                    val trimmedEnd = rawLine.trimEnd()
-                    // Handle OBJ backslash line continuation
-                    if (trimmedEnd.endsWith('\\')) {
-                        pending.append(trimmedEnd, 0, trimmedEnd.length - 1).append(' ')
-                        continue
-                    }
-                    val fullLine = if (pending.isNotEmpty()) {
-                        pending.append(trimmedEnd)
-                        val s = pending.toString()
-                        pending.setLength(0)
-                        s
-                    } else {
-                        trimmedEnd
-                    }
+        val c0 = fullLine[p]
+        val c1 = if (p + 1 < len) fullLine[p + 1] else ' '
 
-                    // Skip leading whitespace & BOM
-                    var p = 0
-                    val len = fullLine.length
-                    while (p < len && (fullLine[p] <= ' ' || fullLine[p] == '﻿')) p++
-                    if (p >= len || fullLine[p] == '#') continue
-
-                    val c0 = fullLine[p]
-                    val c1 = if (p + 1 < len) fullLine[p + 1] else ' '
-
-                    // Vertex: "v x y z" (space OR tab separated!)
-                    if ((c0 == 'v' || c0 == 'V') && (c1 == ' ' || c1 == '	')) {
-                        if (preloadedVerts == null) {
-                            splitWhitespaceTokens(fullLine, p + 1, tokens)
-                            if (tokens.size >= 3) {
-                                val x = tokens[0].toFloatOrNull()
-                                val y = tokens[1].toFloatOrNull()
-                                val z = tokens[2].toFloatOrNull()
-                                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
-                                    vx.add(x); vy.add(y); vz.add(z)
-                                }
-                            }
-                        }
-                    } else if ((c0 == 'o' || c0 == 'O' || c0 == 'g' || c0 == 'G') && (c1 == ' ' || c1 == '	')) {
-                        val rawG = fullLine.substring(p + 1).substringBefore('#').trim()
-                        if (rawG.isNotEmpty()) {
-                            currentGroup = rawG
-                            currentBuf = null
-                        }
-                    } else if ((c0 == 'f' || c0 == 'F') && (c1 == ' ' || c1 == '	')) {
-                        faceLines++
-                        if (totalTris >= maxTotalTris) continue
-                        val vCount = if (preloadedVerts != null) preVertCount else vx.size
-                        if (vCount < 3) continue
-                        splitWhitespaceTokens(fullLine, p + 1, tokens)
-                        if (tokens.size < 3) continue
-
-                        val i0 = parseObjVertexIndex(tokens[0], vCount)
-                        if (i0 < 0) continue
-                        var prevIdx = parseObjVertexIndex(tokens[1], vCount)
-                        if (prevIdx < 0) continue
-
-                        val buf = currentBuf ?: getOrCreateBuf(currentGroup).also { currentBuf = it }
-                        val ax: Float; val ay: Float; val az: Float
-                        if (preloadedVerts != null) {
-                            ax = preloadedVerts[i0 * 3]; ay = preloadedVerts[i0 * 3 + 1]; az = preloadedVerts[i0 * 3 + 2]
-                        } else {
-                            ax = vx.data[i0]; ay = vy.data[i0]; az = vz.data[i0]
-                        }
-
-                        for (k in 2 until tokens.size) {
-                            val curIdx = parseObjVertexIndex(tokens[k], vCount)
-                            if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
-                                val bx: Float; val by: Float; val bz: Float
-                                val cx: Float; val cy: Float; val cz: Float
-                                if (preloadedVerts != null) {
-                                    bx = preloadedVerts[prevIdx * 3]; by = preloadedVerts[prevIdx * 3 + 1]; bz = preloadedVerts[prevIdx * 3 + 2]
-                                    cx = preloadedVerts[curIdx * 3]; cy = preloadedVerts[curIdx * 3 + 1]; cz = preloadedVerts[curIdx * 3 + 2]
-                                } else {
-                                    bx = vx.data[prevIdx]; by = vy.data[prevIdx]; bz = vz.data[prevIdx]
-                                    cx = vx.data[curIdx]; cy = vy.data[curIdx]; cz = vz.data[curIdx]
-                                }
-                                buf.addTri(ax, ay, az, bx, by, bz, cx, cy, cz)
-                                totalTris++
-                                prevIdx = curIdx
-                                if (totalTris >= maxTotalTris) break
-                            }
-                        }
-                    }
+        if ((c0 == 'v' || c0 == 'V') && (c1 == ' ' || c1 == '\t')) {
+            splitWhitespaceTokens(fullLine, p + 1, tokens)
+            if (tokens.size >= 3) {
+                val x = tokens[0].toFloatOrNull()
+                val y = tokens[1].toFloatOrNull()
+                val z = tokens[2].toFloatOrNull()
+                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
+                    vx.add(x); vy.add(y); vz.add(z)
                 }
             }
-        }
-
-        val finalVertCount = if (preloadedVerts != null) preVertCount else vx.size
-        val nonEmpty = groupOrder.mapNotNull { gName ->
-            val b = groupMap[gName] ?: return@mapNotNull null
-            if (b.size >= 9) Pair(gName, b.toTrimmedArray()) else null
-        }
-
-        // If OBJ has 2..16 named groups, keep them as separate assembly parts; otherwise merge into one clean part!
-        val outGroups = if (nonEmpty.size in 2..16) {
-            nonEmpty
-        } else if (nonEmpty.size == 1) {
-            listOf(Pair(baseName, nonEmpty.first().second))
-        } else if (nonEmpty.size > 16) {
-            val totalFloats = nonEmpty.sumOf { it.second.size }
-            val merged = FloatArray(totalFloats)
-            var off = 0
-            for ((_, arr) in nonEmpty) {
-                System.arraycopy(arr, 0, merged, off, arr.size)
-                off += arr.size
+        } else if ((c0 == 'o' || c0 == 'O') && (c1 == ' ' || c1 == '\t')) {
+            val rawO = fullLine.substring(p + 1).substringBefore('#').trim()
+            if (rawO.isNotEmpty()) {
+                curO = rawO
+                curG = "" // New object resets generic group
             }
-            listOf(Pair(baseName, merged))
-        } else {
-            emptyList()
-        }
-
-        // If pass 1 had vertices & faces but 0 output triangles (faces appeared before vertices in file), run pass 2!
-        if (outGroups.isEmpty() && preloadedVerts == null && vx.size >= 3 && faceLines > 0) {
-            val allVerts = FloatArray(vx.size * 3)
-            for (i in 0 until vx.size) {
-                allVerts[i * 3] = vx.data[i]
-                allVerts[i * 3 + 1] = vy.data[i]
-                allVerts[i * 3 + 2] = vz.data[i]
+        } else if ((c0 == 'g' || c0 == 'G') && (c1 == ' ' || c1 == '\t')) {
+            val rawG = fullLine.substring(p + 1).substringBefore('#').trim()
+            if (!isGenericObjGroupName(rawG)) {
+                curG = rawG
             }
-            return runPass(allVerts)
+        } else if ((c0 == 'u' || c0 == 'U') && len - p >= 7 && fullLine.regionMatches(p, "usemtl", 0, 6, ignoreCase = true)) {
+            val rawM = fullLine.substring(p + 6).substringBefore('#').trim()
+            if (rawM.isNotEmpty()) curM = rawM
+        } else if ((c0 == 'f' || c0 == 'F') && (c1 == ' ' || c1 == '\t')) {
+            faceLines++
+            splitWhitespaceTokens(fullLine, p + 1, tokens)
+            val nt = (tokens.size - 2).coerceAtLeast(0)
+            if (nt > 0) {
+                totalEstTris += nt
+                val oKey = curO.ifEmpty { baseName }
+                val gKey = curG.ifEmpty { oKey }
+                val mKey = curM.ifEmpty { oKey }
+                oCounts[oKey] = (oCounts[oKey] ?: 0) + nt
+                gCounts[gKey] = (gCounts[gKey] ?: 0) + nt
+                mCounts[mKey] = (mCounts[mKey] ?: 0) + nt
+            }
         }
-        return ObjParseResult(outGroups, finalVertCount, faceLines)
     }
 
-    return runPass(null)
+    val totalVerts = vx.size
+    if (totalVerts < 3 || totalEstTris == 0) {
+        return ObjParseResult(emptyList(), totalVerts, faceLines, 0)
+    }
+
+    // Choose best part-splitting hierarchy: o (objects) > g (groups) > usemtl (materials) > prefix-merged > single
+    val splitMode = when {
+        oCounts.size in 2..48 -> 0 // Split by 'o' object
+        gCounts.size in 2..48 -> 1 // Split by 'g' group
+        mCounts.size in 2..32 -> 2 // Split by 'usemtl' material
+        oCounts.size > 48 -> 3     // Merge >48 sub-objects by prefix
+        gCounts.size > 48 -> 4     // Merge >48 sub-groups by prefix
+        else -> 5                  // Single solid mesh
+    }
+
+    // Never drop later parts! If totalEstTris exceeds 650,000, uniformly stride EVERY group evenly.
+    val maxTotalTrisBudget = 650_000
+    val triStride = if (totalEstTris > maxTotalTrisBudget) {
+        ceil(totalEstTris.toDouble() / maxTotalTrisBudget.toDouble()).toInt().coerceAtLeast(2)
+    } else {
+        1
+    }
+
+    // ===== PASS 2: Stream ALL faces across EVERY part with exact positive + negative vertex resolution =====
+    val groupOrder = ArrayList<String>(16)
+    val groupMap = LinkedHashMap<String, PrimitiveFloatBuffer>(16)
+    val groupTriCursor = HashMap<String, Int>(16)
+    curO = ""
+    curG = ""
+    curM = ""
+    var vertsSeenSoFar = 0
+    var totalTrisKept = 0
+
+    fun pickGroupKey(): String {
+        val oKey = curO.ifEmpty { baseName }
+        return when (splitMode) {
+            0 -> oKey
+            1 -> curG.ifEmpty { oKey }
+            2 -> curM.ifEmpty { oKey }
+            3 -> objPrefixKey(oKey)
+            4 -> objPrefixKey(curG.ifEmpty { oKey })
+            else -> baseName
+        }
+    }
+
+    fun getBuf(key: String): PrimitiveFloatBuffer {
+        return groupMap.getOrPut(key) {
+            groupOrder.add(key)
+            val est = when (splitMode) {
+                0 -> oCounts[key] ?: 512
+                1 -> gCounts[key] ?: 512
+                2 -> mCounts[key] ?: 512
+                else -> 2048
+            }
+            PrimitiveFloatBuffer(((est / triStride).coerceIn(64, 120_000)) * 9)
+        }
+    }
+
+    streamObjLines(context, uri, charset, bomSkip) { fullLine ->
+        var p = 0
+        val len = fullLine.length
+        while (p < len && (fullLine[p] <= ' ' || fullLine[p] == '\uFEFF')) p++
+        if (p >= len || fullLine[p] == '#') return@streamObjLines
+
+        val c0 = fullLine[p]
+        val c1 = if (p + 1 < len) fullLine[p + 1] else ' '
+
+        if ((c0 == 'v' || c0 == 'V') && (c1 == ' ' || c1 == '\t')) {
+            splitWhitespaceTokens(fullLine, p + 1, tokens)
+            if (tokens.size >= 3) {
+                val x = tokens[0].toFloatOrNull()
+                val y = tokens[1].toFloatOrNull()
+                val z = tokens[2].toFloatOrNull()
+                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
+                    vertsSeenSoFar++
+                }
+            }
+        } else if ((c0 == 'o' || c0 == 'O') && (c1 == ' ' || c1 == '\t')) {
+            val rawO = fullLine.substring(p + 1).substringBefore('#').trim()
+            if (rawO.isNotEmpty()) {
+                curO = rawO
+                curG = ""
+            }
+        } else if ((c0 == 'g' || c0 == 'G') && (c1 == ' ' || c1 == '\t')) {
+            val rawG = fullLine.substring(p + 1).substringBefore('#').trim()
+            if (!isGenericObjGroupName(rawG)) {
+                curG = rawG
+            }
+        } else if ((c0 == 'u' || c0 == 'U') && len - p >= 7 && fullLine.regionMatches(p, "usemtl", 0, 6, ignoreCase = true)) {
+            val rawM = fullLine.substring(p + 6).substringBefore('#').trim()
+            if (rawM.isNotEmpty()) curM = rawM
+        } else if ((c0 == 'f' || c0 == 'F') && (c1 == ' ' || c1 == '\t')) {
+            splitWhitespaceTokens(fullLine, p + 1, tokens)
+            if (tokens.size < 3) return@streamObjLines
+
+            val i0 = parseObjVertexIndex(tokens[0], vertsSeenSoFar, totalVerts)
+            if (i0 < 0) return@streamObjLines
+            var prevIdx = parseObjVertexIndex(tokens[1], vertsSeenSoFar, totalVerts)
+            if (prevIdx < 0) return@streamObjLines
+
+            val key = pickGroupKey()
+            val buf = getBuf(key)
+            val ax = vx.data[i0]; val ay = vy.data[i0]; val az = vz.data[i0]
+            var gCursor = groupTriCursor[key] ?: 0
+
+            for (k in 2 until tokens.size) {
+                val curIdx = parseObjVertexIndex(tokens[k], vertsSeenSoFar, totalVerts)
+                if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
+                    val keep = (triStride == 1) || (gCursor % triStride == 0)
+                    gCursor++
+                    if (keep) {
+                        buf.addTri(
+                            ax, ay, az,
+                            vx.data[prevIdx], vy.data[prevIdx], vz.data[prevIdx],
+                            vx.data[curIdx], vy.data[curIdx], vz.data[curIdx]
+                        )
+                        totalTrisKept++
+                    }
+                    prevIdx = curIdx
+                }
+            }
+            groupTriCursor[key] = gCursor
+        }
+    }
+
+    val nonEmpty = groupOrder.mapNotNull { gName ->
+        val b = groupMap[gName] ?: return@mapNotNull null
+        if (b.size >= 9) Pair(gName, b.toTrimmedArray()) else null
+    }
+
+    // If prefix-merging still exceeded 36 tiny CAD fragments, merge smallest fragments into baseName while keeping top 32 parts!
+    val finalGroups = if (nonEmpty.size <= 36) {
+        nonEmpty
+    } else {
+        val sorted = nonEmpty.sortedByDescending { it.second.size }
+        val kept = ArrayList<Pair<String, FloatArray>>(33)
+        kept.addAll(sorted.take(32))
+        val rest = sorted.drop(32)
+        val restFloats = rest.sumOf { it.second.size }
+        val mergedRest = FloatArray(restFloats)
+        var off = 0
+        for ((_, arr) in rest) {
+            System.arraycopy(arr, 0, mergedRest, off, arr.size)
+            off += arr.size
+        }
+        if (mergedRest.size >= 9) kept.add(Pair("${baseName}_Misc", mergedRest))
+        kept
+    }
+
+    return ObjParseResult(finalGroups, totalVerts, faceLines, totalTrisKept)
 }
 
 private fun loadPartsFromSingleUri(
@@ -653,8 +758,7 @@ internal fun importAssemblyPartsFromUris(
         val ctr = floatArrayOf((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f)
         val maxExt = max(ext[0], max(ext[1], ext[2]))
         val unitToMm = when {
-            maxExt in 0.08f..6.5f -> 1000f
-            maxExt in 6.5f..65f -> 10f
+            maxExt in 0.08f..5.5f -> 1000f
             else -> 1f
         }
 
@@ -764,7 +868,7 @@ internal fun importAssemblyPartsFromUris(
     }
 
     // 3. Transform each part into aligned assembly mm, then center each part around its own local origin!
-    val perPartBudget = (2800 / rawParts.size.coerceIn(1, 8)).coerceIn(320, 1400)
+    val perPartBudget = (3400 / rawParts.size.coerceIn(1, 18)).coerceIn(160, 1400)
     val builtParts = ArrayList<AssemblyPart>(rawParts.size)
     var totalLenEst = 500f
 
@@ -1245,4 +1349,149 @@ internal fun exportPartsToBinaryStlUri(
     } ?: return 0
 
     return totalTris
+}
+
+// ======================= CONNECTED-COMPONENT SHELL SPLITTER (1 MERGED MESH -> SEPARATE PARTS) =======================
+
+internal fun splitPartByConnectedIslands(part: AssemblyPart, maxParts: Int = 20): List<AssemblyPart> {
+    val arr = part.rawMmFloats
+    val nTris = arr.size / 9
+    if (nTris < 4) return listOf(part)
+
+    // Transform vertices into current assembly mm first so split parts stay locked in exact positions!
+    val worldArr = FloatArray(arr.size)
+    var i = 0
+    while (i + 2 < arr.size) {
+        val wp = transformPartPointMm(Vec3f(arr[i], arr[i + 1], arr[i + 2]), part)
+        worldArr[i] = wp.x; worldArr[i + 1] = wp.y; worldArr[i + 2] = wp.z
+        i += 3
+    }
+
+    // Union-Find across triangles sharing quantized vertices (0.25mm spatial hash tolerance)
+    val parent = IntArray(nTris) { it }
+    fun find(start: Int): Int {
+        var r = start
+        while (parent[r] != r) r = parent[r]
+        var cur = start
+        while (cur != r) {
+            val nxt = parent[cur]
+            parent[cur] = r
+            cur = nxt
+        }
+        return r
+    }
+    fun union(a: Int, b: Int) {
+        val ra = find(a); val rb = find(b)
+        if (ra != rb) parent[ra] = rb
+    }
+
+    val invTol = 4.0f // 0.25mm quantization
+    val vertOwner = HashMap<Long, Int>(min(nTris * 2, 260_000))
+    fun packKey(x: Float, y: Float, z: Float): Long {
+        val ix = (round(x * invTol).toLong() + 524_288L) and 0xFFFFFL
+        val iy = (round(y * invTol).toLong() + 524_288L) and 0xFFFFFL
+        val iz = (round(z * invTol).toLong() + 524_288L) and 0xFFFFFL
+        return (ix shl 40) or (iy shl 20) or iz
+    }
+
+    for (ti in 0 until nTris) {
+        val base = ti * 9
+        for (v in 0..2) {
+            val k = packKey(worldArr[base + v * 3], worldArr[base + v * 3 + 1], worldArr[base + v * 3 + 2])
+            val prev = vertOwner.putIfAbsent(k, ti)
+            if (prev != null) union(ti, prev)
+        }
+    }
+
+    // Group triangles by connected component root
+    val compCounts = HashMap<Int, Int>(32)
+    for (ti in 0 until nTris) {
+        val r = find(ti)
+        compCounts[r] = (compCounts[r] ?: 0) + 1
+    }
+    if (compCounts.size <= 1) return listOf(part)
+
+    val sortedRoots = compCounts.entries.sortedByDescending { it.value }
+    val keepCount = min(sortedRoots.size, maxParts)
+    val keepSet = HashSet<Int>(keepCount * 2)
+    val rootToBucket = HashMap<Int, Int>(sortedRoots.size * 2)
+    for (idx in 0 until keepCount) {
+        val r = sortedRoots[idx].key
+        keepSet.add(r)
+        rootToBucket[r] = idx
+    }
+    val hasMisc = sortedRoots.size > keepCount
+    val numBuckets = keepCount + if (hasMisc) 1 else 0
+    val bucketBuffers = Array(numBuckets) { bIdx ->
+        val estTris = if (bIdx < keepCount) sortedRoots[bIdx].value else 128
+        PrimitiveFloatBuffer(estTris * 9)
+    }
+
+    for (ti in 0 until nTris) {
+        val r = find(ti)
+        val bIdx = rootToBucket[r] ?: keepCount
+        val base = ti * 9
+        bucketBuffers[bIdx].addTri(
+            worldArr[base], worldArr[base + 1], worldArr[base + 2],
+            worldArr[base + 3], worldArr[base + 4], worldArr[base + 5],
+            worldArr[base + 6], worldArr[base + 7], worldArr[base + 8]
+        )
+    }
+
+    val perPartBudget = (3200 / numBuckets.coerceIn(1, 16)).coerceIn(180, 1200)
+    val result = ArrayList<AssemblyPart>(numBuckets)
+    for (bIdx in 0 until numBuckets) {
+        val wArr = bucketBuffers[bIdx].toTrimmedArray()
+        if (wArr.size < 9) continue
+        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+        var j = 0
+        while (j + 2 < wArr.size) {
+            val x = wArr[j]; val y = wArr[j + 1]; val z = wArr[j + 2]
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+            j += 3
+        }
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val cz = (minZ + maxZ) * 0.5f
+        val localArr = FloatArray(wArr.size)
+        j = 0
+        while (j + 2 < wArr.size) {
+            localArr[j] = wArr[j] - cx
+            localArr[j + 1] = wArr[j + 1] - cy
+            localArr[j + 2] = wArr[j + 2] - cz
+            j += 3
+        }
+        val pMaxExt = max(maxX - minX, max(maxY - minY, maxZ - minZ)).coerceAtLeast(1f)
+        val dispTris = decimateWatertightVertexCluster(localArr, minX - cx, minY - cy, minZ - cz, pMaxExt, targetMaxTris = perPartBudget)
+        val sideHint = when {
+            cx < -22f -> "_L"
+            cx > 22f -> "_R"
+            else -> ""
+        }
+        val pName = if (hasMisc && bIdx == keepCount) {
+            "${part.name}_SmallParts"
+        } else {
+            "${part.name}_P${bIdx + 1}$sideHint"
+        }
+        val pTag = when {
+            abs(cx) < 25f -> 1
+            else -> 0
+        }
+        result.add(
+            AssemblyPart(
+                id = UUID.randomUUID().toString(),
+                name = pName,
+                rawMmFloats = localArr,
+                displayTris = dispTris.map { it.copy(partTag = pTag) },
+                basePosMm = Vec3f(cx, cy, cz),
+                role = ControlSurfaceRole.FIXED,
+                partTag = pTag
+            )
+        )
+    }
+    return if (result.size > 1) result else listOf(part)
 }
