@@ -179,7 +179,10 @@ internal data class CadLabState(
     val sidePicName: String = "None",
     val topSil: TopSilhouette? = null,
     val sideSil: SideSilhouette? = null,
-    val importedRawMesh: AirframeMesh3D? = null
+    val importedRawMesh: AirframeMesh3D? = null,
+    val assemblyParts: List<AssemblyPart> = emptyList(),
+    val selectedPartId: String? = null,
+    val assemblyAlignment: AssemblyAlignment? = null
 )
 
 internal data class TestedAirframeProfile(
@@ -204,7 +207,10 @@ internal data class TestedAirframeProfile(
     val maxLevelSpeedMs: Double = 26.0,
     val topThrustLimitedSpeedMs: Double = 26.0,
     val maxClimbRateMs: Double = 7.0,
-    val canSustainLevelFlight: Boolean = true
+    val canSustainLevelFlight: Boolean = true,
+    val movingSurfaces: List<SimMovingSurface> = emptyList(),
+    val flapAreaM2: Double = 0.0,
+    val flapClBoostMax: Double = 0.0
 )
 
 internal fun recomputeTestedProfilePropulsion(
@@ -246,7 +252,7 @@ internal fun recomputeTestedProfilePropulsion(
     )
 }
 
-private fun buildSimLightweightTris(mesh: AirframeMesh3D, maxSimTris: Int = 1150): List<MeshTri> {
+internal fun buildSimLightweightTris(mesh: AirframeMesh3D, maxSimTris: Int = 1150): List<MeshTri> {
     if (mesh.tris.size <= maxSimTris) return mesh.tris
     // Watertight re-clustering down to ~1,000 tris for buttery 30 FPS terrain+aircraft rendering in 3D Sim
     var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
@@ -306,13 +312,20 @@ internal fun AirframeLabTab(
     var orbitPitchDeg by remember { mutableFloatStateOf(24f) }
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
 
-    // Hoisted CAD upload states (persist cleanly when switching between Airframe and 3D Sim!)
+    // Hoisted CAD upload & Multi-Part Assembly states (persist cleanly across tab switches!)
     val topPicName = cadLabState.topPicName
     val sidePicName = cadLabState.sidePicName
     val topSil = cadLabState.topSil
     val sideSil = cadLabState.sideSil
     val importedRawMesh = cadLabState.importedRawMesh
+    val assemblyParts = cadLabState.assemblyParts
+    val selectedPartId = cadLabState.selectedPartId ?: assemblyParts.firstOrNull()?.id
+    val selectedPart = assemblyParts.firstOrNull { it.id == selectedPartId }
     var isProcessingCad by remember { mutableStateOf(false) }
+    var processingLabel by remember { mutableStateOf("Building watertight 3D airframe...") }
+    var testDeflectDeg by remember { mutableFloatStateOf(0f) }
+    var aeroFlapDeployPct by remember { mutableFloatStateOf(0f) }
+    var pendingExportSelectedOnly by remember { mutableStateOf(true) }
 
     // Local editable String states so user can freely backspace, clear, and type numbers without cursor fighting!
     var weightText by remember { mutableStateOf(airframeSpec.weightGrams.toString()) }
@@ -352,8 +365,56 @@ internal fun AirframeLabTab(
         }
     }
 
-    // Apply orientation rotation to imported STL/OBJ and re-extract real aerodynamic metrics!
+    fun syncSpecFromAssemblyParts(parts: List<AssemblyPart>, msgPrefix: String? = null) {
+        val m = extractAssemblyMetricsFromParts(parts) ?: return
+        val updated = airframeSpec.copy(
+            wingspanMm = m.wingspanMm.coerceIn(150, 5000),
+            lengthMm = m.lengthMm.coerceIn(150, 4000),
+            meanChordMm = m.meanChordMm.coerceIn(30, 800),
+            thicknessPct = m.thicknessPct.coerceIn(6.0, 22.0),
+            sweepDeg = m.sweepDeg.coerceIn(0.0, 45.0)
+        )
+        onAirframeSpecChange(updated)
+        syncTextFieldsFromSpec(updated)
+        if (msgPrefix != null) {
+            onStatus("$msgPrefix — Span ${m.wingspanMm}mm × Len ${m.lengthMm}mm (Chord ~${m.meanChordMm}mm)")
+        }
+    }
+
+    fun updateAssemblyPart(partId: String, updater: (AssemblyPart) -> AssemblyPart) {
+        val nextList = assemblyParts.map { if (it.id == partId) updater(it) else it }
+        onCadLabStateChange(cadLabState.copy(assemblyParts = nextList))
+    }
+
+    // Apply orientation rotation to whole assembly (or single imported mesh) and re-extract aero metrics!
     fun transformImportedMesh(opLabel: String, rotateFn: (Vec3f) -> Vec3f) {
+        if (assemblyParts.isNotEmpty()) {
+            val rotatedParts = assemblyParts.map { p ->
+                val arr = p.rawMmFloats
+                val newArr = FloatArray(arr.size)
+                var i = 0
+                while (i + 2 < arr.size) {
+                    val rv = rotateFn(Vec3f(arr[i], arr[i + 1], arr[i + 2]))
+                    newArr[i] = rv.x; newArr[i + 1] = rv.y; newArr[i + 2] = rv.z
+                    i += 3
+                }
+                val newDisp = p.displayTris.map { t -> MeshTri(rotateFn(t.a), rotateFn(t.b), rotateFn(t.c), t.partTag) }
+                val newPos = rotateFn(Vec3f(p.posXmm, p.posYmm, p.posZmm))
+                val newBase = rotateFn(p.basePosMm)
+                p.copy(
+                    rawMmFloats = newArr,
+                    displayTris = newDisp,
+                    basePosMm = newBase,
+                    posXmm = newPos.x,
+                    posYmm = newPos.y,
+                    posZmm = newPos.z,
+                    revision = p.revision + 1
+                )
+            }
+            onCadLabStateChange(cadLabState.copy(assemblyParts = rotatedParts))
+            syncSpecFromAssemblyParts(rotatedParts, opLabel)
+            return
+        }
         val cur = importedRawMesh ?: return
         val rotatedTris = cur.tris.map { t -> MeshTri(rotateFn(t.a), rotateFn(t.b), rotateFn(t.c), t.partTag) }
         val rebuilt = finalizeAlignedMeshFromMillimeterTris(rotatedTris, cur.sourceLabel)
@@ -372,16 +433,37 @@ internal fun AirframeLabTab(
         }
     }
 
-    // Active 3D mesh (rebuilds cleanly when CAD pics, STL/OBJ, frameType, or dimensions change)
+    // Active 3D mesh + selected hinge line + flap area (supports Multi-Part Assembly, CAD Pics, or Parametric!)
+    val assemblyPreview = remember(assemblyParts, selectedPartId, testDeflectDeg, airframeSpec) {
+        if (assemblyParts.isNotEmpty()) {
+            buildAssembledPreview(assemblyParts, selectedPartId, testDeflectDeg, airframeSpec)
+        } else {
+            null
+        }
+    }
+
     val activeMesh = remember(
-        importedRawMesh, topSil, sideSil, frameType,
+        assemblyPreview, importedRawMesh, topSil, sideSil, frameType,
         airframeSpec.wingspanMm, airframeSpec.lengthMm, airframeSpec.meanChordMm,
         airframeSpec.thicknessPct, airframeSpec.sweepDeg
     ) {
         when {
-            importedRawMesh != null -> scaleImportedMesh(importedRawMesh!!, airframeSpec)
-            topSil != null -> buildMeshFromCadSilhouettes(topSil!!, sideSil, airframeSpec)
+            assemblyPreview != null -> assemblyPreview.mesh
+            importedRawMesh != null -> scaleImportedMesh(importedRawMesh, airframeSpec)
+            topSil != null -> buildMeshFromCadSilhouettes(topSil, sideSil, airframeSpec)
             else -> buildParametricAirframeMesh(frameType, airframeSpec)
+        }
+    }
+
+    val activeFlapAreaM2 = assemblyPreview?.flapAreaM2 ?: 0.0
+    val activeFlapClBoostMax = remember(activeFlapAreaM2, activeMesh.extractedAreaM2, airframeSpec.wingspanMm, airframeSpec.meanChordMm) {
+        if (activeFlapAreaM2 <= 1e-5) {
+            0.0
+        } else {
+            val baseArea = activeMesh.extractedAreaM2 ?: ((airframeSpec.wingspanMm / 1000.0) * (airframeSpec.meanChordMm / 1000.0)).coerceAtLeast(0.01)
+            val flapRatio = (activeFlapAreaM2 / baseArea).coerceIn(0.0, 0.45)
+            // Realistic plain/slotted flap CLmax lift gain proportional to flap area ratio (up to +0.42 CLmax)
+            (flapRatio * 1.15).coerceIn(0.08, 0.42)
         }
     }
 
@@ -395,14 +477,15 @@ internal fun AirframeLabTab(
         }
     }
 
-    val aeroResult = remember(airframeSpec, activeMesh, frameType, weather, testAirspeedMs, testAoaDeg) {
+    val aeroResult = remember(airframeSpec, activeMesh, frameType, weather, testAirspeedMs, testAoaDeg, activeFlapClBoostMax, aeroFlapDeployPct) {
         computeAirframeAero(
             spec = airframeSpec,
             mesh = activeMesh,
             frameType = frameType,
             weather = weather,
             airspeedMs = testAirspeedMs.toDouble(),
-            aoaDeg = testAoaDeg.toDouble()
+            aoaDeg = testAoaDeg.toDouble(),
+            flapClBoost = activeFlapClBoostMax * (aeroFlapDeployPct / 100.0)
         )
     }
 
@@ -476,42 +559,77 @@ internal fun AirframeLabTab(
         }
     }
 
-    val mesh3dPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
+    var appendPartsOnPick by remember { mutableStateOf(false) }
+
+    val multiStlPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val isAppend = appendPartsOnPick && assemblyParts.isNotEmpty()
+            val reuseAlign = if (isAppend) cadLabState.assemblyAlignment else null
             isProcessingCad = true
-            onStatus("Importing & auto-aligning 3D CAD mesh (.STL / .OBJ)...")
+            processingLabel = "Assembling ${uris.size} STL/OBJ part(s)..."
+            onStatus("Importing & assembling ${uris.size} 3D CAD part(s)...")
             Thread {
-                val displayName = resolveUriDisplayName(context, uri)
-                val parsed = runCatching { parseStlOrObjFromUri(context, uri, displayName) }.getOrNull()
+                val res = runCatching { importAssemblyPartsFromUris(context, uris, reuseAlign) }.getOrNull()
                 mainHandler.post {
                     isProcessingCad = false
-                    if (parsed != null) {
+                    if (res != null) {
+                        val (newParts, align) = res
+                        val combined = if (isAppend) assemblyParts + newParts else newParts
+                        val selId = newParts.firstOrNull()?.id ?: combined.firstOrNull()?.id
+                        val labelTxt = if (combined.size == 1) combined.first().name else "${combined.size} STL parts assembled"
                         onCadLabStateChange(
                             CadLabState(
-                                topPicName = displayName,
-                                sidePicName = "3D CAD Mesh",
+                                topPicName = labelTxt,
+                                sidePicName = "Multi-Part STL",
                                 topSil = null,
                                 sideSil = null,
-                                importedRawMesh = parsed
+                                importedRawMesh = null,
+                                assemblyParts = combined,
+                                selectedPartId = selId,
+                                assemblyAlignment = align
                             )
                         )
-                        val m = parsed.importedMetrics
-                        if (m != null) {
-                            val updated = airframeSpec.copy(
-                                wingspanMm = m.wingspanMm.coerceIn(150, 5000),
-                                lengthMm = m.lengthMm.coerceIn(150, 4000),
-                                meanChordMm = m.meanChordMm.coerceIn(30, 800),
-                                thicknessPct = m.thicknessPct.coerceIn(6.0, 22.0),
-                                sweepDeg = m.sweepDeg.coerceIn(0.0, 45.0)
-                            )
-                            onAirframeSpecChange(updated)
-                            syncTextFieldsFromSpec(updated)
-                            onStatus("Loaded $displayName (${parsed.tris.size} tris) — Span ${m.wingspanMm}mm x Len ${m.lengthMm}mm")
-                        } else {
-                            onStatus("Loaded 3D CAD mesh: $displayName (${parsed.tris.size} tris)")
+                        syncSpecFromAssemblyParts(combined, "Assembled ${combined.size} part(s)")
+                        if (combined.size > 1) {
+                            rightSubTab = 1 // Jump straight to Parts workshop so user can inspect & bind moving parts!
                         }
                     } else {
-                        onStatus("Failed to parse file — supported formats: binary/ASCII .STL and .OBJ")
+                        onStatus("Failed to import STL/OBJ — verify valid binary/ASCII .STL or .OBJ files")
+                    }
+                }
+            }.start()
+        }
+    }
+
+    val stlExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("model/stl")) { uri ->
+        if (uri != null) {
+            val partsToSave = if (pendingExportSelectedOnly) {
+                listOfNotNull(selectedPart)
+            } else {
+                assemblyParts.filter { it.visible }
+            }
+            if (partsToSave.isEmpty()) {
+                onStatus("No visible STL part to export")
+                return@rememberLauncherForActivityResult
+            }
+            isProcessingCad = true
+            processingLabel = "Exporting full-res Binary .STL..."
+            Thread {
+                val triCount = runCatching {
+                    exportPartsToBinaryStlUri(
+                        context = context,
+                        uri = uri,
+                        parts = partsToSave,
+                        centerOnOrigin = pendingExportSelectedOnly
+                    )
+                }.getOrDefault(0)
+                mainHandler.post {
+                    isProcessingCad = false
+                    if (triCount > 0) {
+                        val scope = if (pendingExportSelectedOnly) partsToSave.first().name else "Full Frame (${partsToSave.size} parts)"
+                        onStatus("Exported $scope to Binary STL ($triCount tris, mm) — ready to slice & 3D print!")
+                    } else {
+                        onStatus("STL export failed — check storage destination")
                     }
                 }
             }.start()
@@ -554,7 +672,8 @@ internal fun AirframeLabTab(
                         animPhase = animPhase,
                         orbitYawDeg = orbitYawDeg,
                         orbitPitchDeg = orbitPitchDeg,
-                        zoomScale = zoomScale
+                        zoomScale = zoomScale,
+                        selectedHingeM = assemblyPreview?.selectedHingeM
                     )
                 }
 
@@ -575,8 +694,8 @@ internal fun AirframeLabTab(
                                 selected = viewMode == m,
                                 onClick = {
                                     viewMode = m
-                                    if (m == LabViewMode.STRESS) rightSubTab = 1
-                                    if (m == LabViewMode.AERO) rightSubTab = 2
+                                    if (m == LabViewMode.STRESS) rightSubTab = 2
+                                    if (m == LabViewMode.AERO) rightSubTab = 3
                                 },
                                 label = { Text(m.label, fontSize = 10.sp) },
                                 modifier = Modifier.height(26.dp)
@@ -602,7 +721,7 @@ internal fun AirframeLabTab(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (importedRawMesh != null) {
+                        if (importedRawMesh != null || assemblyParts.isNotEmpty()) {
                             TextButton(
                                 onClick = { transformImportedMesh("Rotated 90°") { v -> Vec3f(v.z, v.y, -v.x) } },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
@@ -753,7 +872,7 @@ internal fun AirframeLabTab(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                            Text("Building watertight 3D airframe...", color = Color.White, fontSize = 12.sp)
+                            Text(processingLabel, color = Color.White, fontSize = 12.sp)
                         }
                     }
                 }
@@ -774,32 +893,35 @@ internal fun AirframeLabTab(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     FilterChip(
                         selected = rightSubTab == 0,
-                        onClick = { rightSubTab = 0 },
-                        label = { Text("CAD & Wt", fontSize = 10.sp) },
-                        modifier = Modifier.weight(1f).height(30.dp)
+                        onClick = { rightSubTab = 0; viewMode = LabViewMode.MODEL },
+                        label = { Text("CAD", fontSize = 9.sp, maxLines = 1) },
+                        modifier = Modifier.weight(1f).height(28.dp)
                     )
                     FilterChip(
                         selected = rightSubTab == 1,
-                        onClick = {
-                            rightSubTab = 1
-                            viewMode = LabViewMode.STRESS
+                        onClick = { rightSubTab = 1; viewMode = LabViewMode.MODEL },
+                        label = {
+                            val badge = if (assemblyParts.isNotEmpty()) " (${assemblyParts.size})" else ""
+                            Text("Parts$badge", fontSize = 9.sp, maxLines = 1)
                         },
-                        label = { Text("Stress", fontSize = 10.sp) },
-                        modifier = Modifier.weight(1f).height(30.dp)
+                        modifier = Modifier.weight(1.15f).height(28.dp)
                     )
                     FilterChip(
                         selected = rightSubTab == 2,
-                        onClick = {
-                            rightSubTab = 2
-                            viewMode = LabViewMode.AERO
-                        },
-                        label = { Text("Aero", fontSize = 10.sp) },
-                        modifier = Modifier.weight(1f).height(30.dp)
+                        onClick = { rightSubTab = 2; viewMode = LabViewMode.STRESS },
+                        label = { Text("Stress", fontSize = 9.sp, maxLines = 1) },
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    FilterChip(
+                        selected = rightSubTab == 3,
+                        onClick = { rightSubTab = 3; viewMode = LabViewMode.AERO },
+                        label = { Text("Aero", fontSize = 9.sp, maxLines = 1) },
+                        modifier = Modifier.weight(1f).height(28.dp)
                     )
                 }
 
@@ -814,44 +936,57 @@ internal fun AirframeLabTab(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("1. Upload CAD Pics or .STL/.OBJ → 3D", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
+                            Text("1. Upload Multi-Part .STL Assembly or CAD Pics", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF81D4FA))
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
-                                    onClick = { topPicPicker.launch(arrayOf("image/*")) },
-                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    onClick = {
+                                        appendPartsOnPick = false
+                                        multiStlPicker.launch(arrayOf("*/*"))
+                                    },
+                                    modifier = Modifier.weight(1.25f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Top CAD Pic", fontSize = 10.sp, maxLines = 1)
+                                    Text("Upload STL Part(s)", fontSize = 10.sp, maxLines = 1)
                                 }
-                                Button(
-                                    onClick = { sidePicPicker.launch(arrayOf("image/*")) },
-                                    modifier = Modifier.weight(1f).height(34.dp),
+                                FilledTonalButton(
+                                    onClick = {
+                                        appendPartsOnPick = true
+                                        multiStlPicker.launch(arrayOf("*/*"))
+                                    },
+                                    modifier = Modifier.weight(0.95f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Side CAD Pic", fontSize = 10.sp, maxLines = 1)
+                                    Text("+ Add Part(s)", fontSize = 10.sp, maxLines = 1)
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedButton(
-                                    onClick = { mesh3dPicker.launch(arrayOf("*/*")) },
-                                    modifier = Modifier.weight(1f).height(32.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    onClick = { topPicPicker.launch(arrayOf("image/*")) },
+                                    modifier = Modifier.weight(1f).height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                                 ) {
-                                    Text("Import .STL / .OBJ", fontSize = 10.sp, maxLines = 1)
+                                    Text("Top Pic", fontSize = 10.sp, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { sidePicPicker.launch(arrayOf("image/*")) },
+                                    modifier = Modifier.weight(1f).height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Side Pic", fontSize = 10.sp, maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = {
                                         onCadLabStateChange(CadLabState())
                                         onStatus("Reset to parametric ${frameType.displayName} 3D model")
                                     },
-                                    modifier = Modifier.height(32.dp),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    modifier = Modifier.height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                 ) {
                                     Text("Reset", fontSize = 10.sp)
                                 }
                             }
 
-                            if (importedRawMesh != null) {
+                            if (importedRawMesh != null || assemblyParts.isNotEmpty()) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                     FilledTonalButton(
                                         onClick = { transformImportedMesh("Yaw 90°") { v -> Vec3f(v.z, v.y, -v.x) } },
@@ -1050,6 +1185,512 @@ internal fun AirframeLabTab(
                     }
 
                     1 -> {
+                        // Multi-Part Assembly Editor, Flaps/Control Surface Builder, Moving Surface Binding & Binary STL Export!
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = {
+                                        appendPartsOnPick = assemblyParts.isNotEmpty()
+                                        multiStlPicker.launch(arrayOf("*/*"))
+                                    },
+                                    modifier = Modifier.weight(1f).height(32.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(if (assemblyParts.isEmpty()) "Upload STL Part(s)" else "+ Add STL Part(s)", fontSize = 10.sp, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (assemblyParts.isNotEmpty()) {
+                                            syncSpecFromAssemblyParts(assemblyParts, "Synced frame dimensions")
+                                        }
+                                    },
+                                    enabled = assemblyParts.isNotEmpty(),
+                                    modifier = Modifier.height(32.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Sync Size", fontSize = 10.sp)
+                                }
+                            }
+
+                            // Quick Add Printable Flaps & Control Surfaces onto the wings/tail!
+                            Text("Add Control Surfaces / Flaps (Watertight STL)", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF81D4FA))
+                            val refSpan = airframeSpec.wingspanMm.toFloat().coerceIn(250f, 3500f)
+                            val refLen = airframeSpec.lengthMm.toFloat().coerceIn(250f, 3000f)
+                            val refChord = airframeSpec.meanChordMm.toFloat().coerceIn(45f, 500f)
+                            val refThick = (refChord * (airframeSpec.thicknessPct / 100.0)).toFloat().coerceIn(5f, 32f)
+
+                            fun addSurfacePair(
+                                baseName: String,
+                                leftRole: ControlSurfaceRole,
+                                rightRole: ControlSurfaceRole,
+                                spanFrac: Float,
+                                xOffsetFrac: Float,
+                                chordFrac: Float,
+                                zPosMm: Float
+                            ) {
+                                val sMm = (refSpan * spanFrac).coerceIn(45f, 650f)
+                                val cMm = (refChord * chordFrac).coerceIn(18f, 140f)
+                                val xMm = (refSpan * xOffsetFrac)
+                                val sweep = airframeSpec.sweepDeg.toFloat().coerceIn(0f, 35f)
+                                val leftPart = createProceduralControlPart(
+                                    name = "${baseName}_L",
+                                    role = leftRole,
+                                    procSpec = ProceduralControlSpec(sMm, cMm, refThick * 0.72f, sweep, sideSign = -1),
+                                    posMm = Vec3f(-xMm, 0f, zPosMm)
+                                )
+                                val rightPart = createProceduralControlPart(
+                                    name = "${baseName}_R",
+                                    role = rightRole,
+                                    procSpec = ProceduralControlSpec(sMm, cMm, refThick * 0.72f, sweep, sideSign = 1),
+                                    posMm = Vec3f(xMm, 0f, zPosMm)
+                                )
+                                val nextList = assemblyParts + listOf(leftPart, rightPart)
+                                onCadLabStateChange(
+                                    cadLabState.copy(
+                                        topPicName = "${nextList.size} parts (${baseName}s added)",
+                                        assemblyParts = nextList,
+                                        selectedPartId = leftPart.id
+                                    )
+                                )
+                                onStatus("Added $baseName pair (L+R) — adjust Pos/Span/Chord or test deflection")
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        addSurfacePair(
+                                            baseName = "Flap",
+                                            leftRole = ControlSurfaceRole.LEFT_FLAP,
+                                            rightRole = ControlSurfaceRole.RIGHT_FLAP,
+                                            spanFrac = 0.24f,
+                                            xOffsetFrac = 0.20f,
+                                            chordFrac = 0.28f,
+                                            zPosMm = -refChord * 0.42f
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).height(28.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) { Text("+ Flaps L+R", fontSize = 9.sp, maxLines = 1) }
+
+                                FilledTonalButton(
+                                    onClick = {
+                                        addSurfacePair(
+                                            baseName = "Elevon",
+                                            leftRole = ControlSurfaceRole.LEFT_ELEVON,
+                                            rightRole = ControlSurfaceRole.RIGHT_ELEVON,
+                                            spanFrac = 0.30f,
+                                            xOffsetFrac = 0.32f,
+                                            chordFrac = 0.26f,
+                                            zPosMm = -refChord * 0.46f
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).height(28.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) { Text("+ Elevons", fontSize = 9.sp, maxLines = 1) }
+
+                                FilledTonalButton(
+                                    onClick = {
+                                        addSurfacePair(
+                                            baseName = "Aileron",
+                                            leftRole = ControlSurfaceRole.LEFT_AILERON,
+                                            rightRole = ControlSurfaceRole.RIGHT_AILERON,
+                                            spanFrac = 0.22f,
+                                            xOffsetFrac = 0.36f,
+                                            chordFrac = 0.24f,
+                                            zPosMm = -refChord * 0.44f
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).height(28.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) { Text("+ Ailerons", fontSize = 9.sp, maxLines = 1) }
+
+                                FilledTonalButton(
+                                    onClick = {
+                                        val rud = createProceduralControlPart(
+                                            name = "Rudder",
+                                            role = ControlSurfaceRole.RUDDER,
+                                            procSpec = ProceduralControlSpec(
+                                                spanMm = (refLen * 0.18f).coerceIn(45f, 220f),
+                                                chordMm = (refLen * 0.08f).coerceIn(20f, 95f),
+                                                thicknessMm = 6f,
+                                                sweepDeg = 12f,
+                                                sideSign = 0,
+                                                isVertical = true
+                                            ),
+                                            posMm = Vec3f(0f, refLen * 0.09f, -refLen * 0.46f)
+                                        )
+                                        val nextList = assemblyParts + rud
+                                        onCadLabStateChange(cadLabState.copy(assemblyParts = nextList, selectedPartId = rud.id))
+                                        onStatus("Added Vertical Rudder (CH4) at tail")
+                                    },
+                                    modifier = Modifier.weight(0.85f).height(28.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) { Text("+ Rudder", fontSize = 9.sp, maxLines = 1) }
+                            }
+
+                            if (assemblyParts.isEmpty()) {
+                                Surface(
+                                    color = Color(0x55122942),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Upload multiple .STL parts (wings, fuselage, elevons, tail) to assemble them into one frame, move/scale each part, assign moving control surfaces for 3D Sim, or add printable wing flaps above.",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFB0BEC5),
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            } else {
+                                // Assembled Parts List Selector
+                                Text("Assembled Parts (Tap to Edit)", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF81D4FA))
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    assemblyParts.forEach { part ->
+                                        val isSel = part.id == selectedPart?.id
+                                        Surface(
+                                            color = if (isSel) Color(0x99006064) else Color(0x44122942),
+                                            shape = RoundedCornerShape(7.dp),
+                                            border = if (isSel) GlassCardBorder else null,
+                                            onClick = {
+                                                onCadLabStateChange(cadLabState.copy(selectedPartId = part.id))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = part.name,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (part.visible) Color.White else Color(0xFF78909C),
+                                                    maxLines = 1,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Surface(
+                                                    color = when {
+                                                        part.role.isFlap -> Color(0xAAFF8F00)
+                                                        part.role.isMoving -> Color(0xAAE64A19)
+                                                        else -> Color(0x6637474F)
+                                                    },
+                                                    shape = RoundedCornerShape(4.dp)
+                                                ) {
+                                                    Text(
+                                                        text = part.role.shortLabel,
+                                                        fontSize = 8.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White,
+                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = { updateAssemblyPart(part.id) { it.copy(visible = !it.visible) } },
+                                                    modifier = Modifier.size(22.dp)
+                                                ) {
+                                                    Icon(
+                                                        if (part.visible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                                        contentDescription = "Toggle visible",
+                                                        tint = if (part.visible) Color(0xFF80DEEA) else Color(0xFF607D8B),
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Selected Part Detailed Editor
+                                if (selectedPart != null) {
+                                    HorizontalDivider(color = Color(0x3381D4FA))
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = "Edit: ${selectedPart.name}",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            color = Color(0xFFFFEE58),
+                                            maxLines = 1,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedButton(
+                                            onClick = {
+                                                val mirrored = mirrorAssemblyPartX(selectedPart)
+                                                val nextList = assemblyParts + mirrored
+                                                onCadLabStateChange(cadLabState.copy(assemblyParts = nextList, selectedPartId = mirrored.id))
+                                                onStatus("Mirrored ${selectedPart.name} → ${mirrored.name} (L↔R)")
+                                            },
+                                            modifier = Modifier.height(24.dp),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) { Text("Mirror L↔R", fontSize = 9.sp) }
+                                        IconButton(
+                                            onClick = {
+                                                val rem = assemblyParts.filterNot { it.id == selectedPart.id }
+                                                onCadLabStateChange(cadLabState.copy(assemblyParts = rem, selectedPartId = rem.firstOrNull()?.id))
+                                                onStatus("Removed part ${selectedPart.name}")
+                                            },
+                                            modifier = Modifier.size(24.dp)
+                                        ) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete part", tint = Color(0xFFEF5350), modifier = Modifier.size(15.dp))
+                                        }
+                                    }
+
+                                    // Moving Part Binding for 3D Sim
+                                    Text("3D Sim Motion Role (Select Moving Part)", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF81D4FA))
+                                    val roleRows = listOf(
+                                        listOf(ControlSurfaceRole.FIXED, ControlSurfaceRole.LEFT_ELEVON, ControlSurfaceRole.RIGHT_ELEVON, ControlSurfaceRole.LEFT_FLAP, ControlSurfaceRole.RIGHT_FLAP),
+                                        listOf(ControlSurfaceRole.LEFT_AILERON, ControlSurfaceRole.RIGHT_AILERON, ControlSurfaceRole.ELEVATOR, ControlSurfaceRole.RUDDER, ControlSurfaceRole.PROPELLER)
+                                    )
+                                    roleRows.forEach { rowRoles ->
+                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth()) {
+                                            rowRoles.forEach { r ->
+                                                FilterChip(
+                                                    selected = selectedPart.role == r,
+                                                    onClick = {
+                                                        updateAssemblyPart(selectedPart.id) {
+                                                            it.copy(
+                                                                role = r,
+                                                                partTag = if (r.isMoving) 3 else it.partTag
+                                                            )
+                                                        }
+                                                    },
+                                                    label = { Text(r.shortLabel, fontSize = 8.sp, maxLines = 1) },
+                                                    modifier = Modifier.weight(1f).height(24.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (selectedPart.role.isMoving) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                "Test Deflect: ${testDeflectDeg.roundToInt()}° (Max ±${selectedPart.maxDeflectDeg.roundToInt()}°)",
+                                                fontSize = 10.sp,
+                                                color = Color(0xFFFF80AB),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            FilterChip(
+                                                selected = selectedPart.invertDeflect,
+                                                onClick = { updateAssemblyPart(selectedPart.id) { it.copy(invertDeflect = !it.invertDeflect) } },
+                                                label = { Text("Invert", fontSize = 9.sp) },
+                                                modifier = Modifier.height(22.dp)
+                                            )
+                                        }
+                                        Slider(
+                                            value = testDeflectDeg.coerceIn(-35f, 35f),
+                                            onValueChange = { testDeflectDeg = it },
+                                            valueRange = -35f..35f,
+                                            modifier = Modifier.height(24.dp)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Max Defl: ${selectedPart.maxDeflectDeg.roundToInt()}°", fontSize = 9.sp)
+                                                Slider(
+                                                    value = selectedPart.maxDeflectDeg.coerceIn(5f, 45f),
+                                                    onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(maxDeflectDeg = v.roundToInt().toFloat()) } },
+                                                    valueRange = 5f..45f,
+                                                    modifier = Modifier.height(22.dp)
+                                                )
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Hinge Shift: ${selectedPart.hingeOffsetPct.roundToInt()}%", fontSize = 9.sp)
+                                                Slider(
+                                                    value = selectedPart.hingeOffsetPct.coerceIn(-40f, 40f),
+                                                    onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(hingeOffsetPct = v.roundToInt().toFloat()) } },
+                                                    valueRange = -40f..40f,
+                                                    modifier = Modifier.height(22.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Procedural Flap / Control Surface Geometry Sliders
+                                    val proc = selectedPart.proceduralSpec
+                                    if (proc != null) {
+                                        Text(
+                                            "Control Size: Span ${proc.spanMm.roundToInt()}mm • Chord ${proc.chordMm.roundToInt()}mm • Thick ${fmt(proc.thicknessMm.toDouble(), 1)}mm",
+                                            fontSize = 10.sp,
+                                            color = Color(0xFFFFD54F)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Slider(
+                                                value = proc.spanMm.coerceIn(25f, 800f),
+                                                onValueChange = { v -> updateAssemblyPart(selectedPart.id) { rebuildProceduralPart(it, proc.copy(spanMm = v.roundToInt().toFloat())) } },
+                                                valueRange = 25f..800f,
+                                                modifier = Modifier.weight(1f).height(24.dp)
+                                            )
+                                            Slider(
+                                                value = proc.chordMm.coerceIn(12f, 200f),
+                                                onValueChange = { v -> updateAssemblyPart(selectedPart.id) { rebuildProceduralPart(it, proc.copy(chordMm = v.roundToInt().toFloat())) } },
+                                                valueRange = 12f..200f,
+                                                modifier = Modifier.weight(1f).height(24.dp)
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Slider(
+                                                value = proc.thicknessMm.coerceIn(3f, 45f),
+                                                onValueChange = { v -> updateAssemblyPart(selectedPart.id) { rebuildProceduralPart(it, proc.copy(thicknessMm = (v * 2f).roundToInt() / 2f)) } },
+                                                valueRange = 3f..45f,
+                                                modifier = Modifier.weight(1f).height(24.dp)
+                                            )
+                                            Slider(
+                                                value = proc.sweepDeg.coerceIn(0f, 40f),
+                                                onValueChange = { v -> updateAssemblyPart(selectedPart.id) { rebuildProceduralPart(it, proc.copy(sweepDeg = v.roundToInt().toFloat())) } },
+                                                valueRange = 0f..40f,
+                                                modifier = Modifier.weight(1f).height(24.dp)
+                                            )
+                                        }
+                                    }
+
+                                    // Position (mm) Controls
+                                    val posRange = max(350f, airframeSpec.wingspanMm.toFloat() * 0.8f)
+                                    Text(
+                                        "Move (mm): X ${selectedPart.posXmm.roundToInt()} • Y ${selectedPart.posYmm.roundToInt()} • Z ${selectedPart.posZmm.roundToInt()}",
+                                        fontSize = 10.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Slider(
+                                            value = selectedPart.posXmm.coerceIn(-posRange, posRange),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(posXmm = v.roundToInt().toFloat()) } },
+                                            valueRange = -posRange..posRange,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        Slider(
+                                            value = selectedPart.posYmm.coerceIn(-posRange * 0.6f, posRange * 0.6f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(posYmm = v.roundToInt().toFloat()) } },
+                                            valueRange = (-posRange * 0.6f)..(posRange * 0.6f),
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        Slider(
+                                            value = selectedPart.posZmm.coerceIn(-posRange, posRange),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(posZmm = v.roundToInt().toFloat()) } },
+                                            valueRange = -posRange..posRange,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                    }
+
+                                    // Rotation (deg) Controls
+                                    Text(
+                                        "Rotate (°): Pitch ${selectedPart.rotXDeg.roundToInt()} • Yaw ${selectedPart.rotYDeg.roundToInt()} • Roll ${selectedPart.rotZDeg.roundToInt()}",
+                                        fontSize = 10.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Slider(
+                                            value = selectedPart.rotXDeg.coerceIn(-180f, 180f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(rotXDeg = (v / 5f).roundToInt() * 5f) } },
+                                            valueRange = -180f..180f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        Slider(
+                                            value = selectedPart.rotYDeg.coerceIn(-180f, 180f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(rotYDeg = (v / 5f).roundToInt() * 5f) } },
+                                            valueRange = -180f..180f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        Slider(
+                                            value = selectedPart.rotZDeg.coerceIn(-180f, 180f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(rotZDeg = (v / 5f).roundToInt() * 5f) } },
+                                            valueRange = -180f..180f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                    }
+
+                                    // Scale (Uniform & Independent X/Y/Z) so user can stretch wing span, widen chord, or thicken part!
+                                    Text(
+                                        "Scale: X ${(selectedPart.scaleX * 100f).roundToInt()}% • Y ${(selectedPart.scaleY * 100f).roundToInt()}% • Z ${(selectedPart.scaleZ * 100f).roundToInt()}%",
+                                        fontSize = 10.sp
+                                    )
+                                    val uniScale = ((selectedPart.scaleX + selectedPart.scaleY + selectedPart.scaleZ) / 3f).coerceIn(0.25f, 3.0f)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text("All:", fontSize = 9.sp)
+                                        Slider(
+                                            value = uniScale,
+                                            onValueChange = { v ->
+                                                val s = (v * 20f).roundToInt() / 20f
+                                                updateAssemblyPart(selectedPart.id) { it.copy(scaleX = s, scaleY = s, scaleZ = s) }
+                                            },
+                                            valueRange = 0.25f..3.0f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                updateAssemblyPart(selectedPart.id) {
+                                                    it.copy(
+                                                        posXmm = it.basePosMm.x,
+                                                        posYmm = it.basePosMm.y,
+                                                        posZmm = it.basePosMm.z,
+                                                        rotXDeg = 0f, rotYDeg = 0f, rotZDeg = 0f,
+                                                        scaleX = 1f, scaleY = 1f, scaleZ = 1f
+                                                    )
+                                                }
+                                                testDeflectDeg = 0f
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(22.dp)
+                                        ) { Text("Reset", fontSize = 9.sp) }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Slider(
+                                            value = selectedPart.scaleX.coerceIn(0.25f, 3.0f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(scaleX = (v * 20f).roundToInt() / 20f) } },
+                                            valueRange = 0.25f..3.0f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        Slider(
+                                            value = selectedPart.scaleY.coerceIn(0.25f, 3.0f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(scaleY = (v * 20f).roundToInt() / 20f) } },
+                                            valueRange = 0.25f..3.0f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                        Slider(
+                                            value = selectedPart.scaleZ.coerceIn(0.25f, 3.0f),
+                                            onValueChange = { v -> updateAssemblyPart(selectedPart.id) { it.copy(scaleZ = (v * 20f).roundToInt() / 20f) } },
+                                            valueRange = 0.25f..3.0f,
+                                            modifier = Modifier.weight(1f).height(22.dp)
+                                        )
+                                    }
+
+                                    // Full-Resolution Binary .STL Export for 3D Printing!
+                                    HorizontalDivider(color = Color(0x3381D4FA))
+                                    Text("Export Modified STL for 3D Printing (mm)", fontWeight = FontWeight.Bold, fontSize = 10.sp, color = Color(0xFF69F0AE))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                        Button(
+                                            onClick = {
+                                                pendingExportSelectedOnly = true
+                                                val safeName = selectedPart.name.replace(Regex("[^A-Za-z0-9_\-]"), "_")
+                                                stlExportLauncher.launch("${safeName}_modified.stl")
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20), contentColor = Color.White),
+                                            modifier = Modifier.weight(1f).height(32.dp),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) {
+                                            Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Export Part .STL", fontSize = 9.sp, maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                pendingExportSelectedOnly = false
+                                                val safeName = aircraftName.replace(Regex("[^A-Za-z0-9_\-]"), "_")
+                                                stlExportLauncher.launch("${safeName}_assembled.stl")
+                                            },
+                                            modifier = Modifier.weight(1f).height(32.dp),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("Export Frame .STL", fontSize = 9.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    2 -> {
                         // Structural Stress Test & Net Impact Analysis
                         Column(
                             modifier = Modifier
@@ -1225,6 +1866,20 @@ internal fun AirframeLabTab(
                                 modifier = Modifier.height(26.dp)
                             )
 
+                            if (activeFlapClBoostMax > 0.0) {
+                                Text(
+                                    "Wing Flaps Deploy: ${aeroFlapDeployPct.roundToInt()}% (Area ${fmt(activeFlapAreaM2 * 100.0, 2)} dm² • +${fmt(activeFlapClBoostMax * (aeroFlapDeployPct / 100.0), 2)} CLmax)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFFFD54F)
+                                )
+                                Slider(
+                                    value = aeroFlapDeployPct,
+                                    onValueChange = { aeroFlapDeployPct = (it / 5f).roundToInt() * 5f },
+                                    valueRange = 0f..100f,
+                                    modifier = Modifier.height(26.dp)
+                                )
+                            }
+
                             Surface(
                                 color = Color(0x66122942),
                                 shape = RoundedCornerShape(8.dp),
@@ -1305,11 +1960,15 @@ internal fun AirframeLabTab(
 
                 Button(
                     onClick = {
-                        val simTris = buildSimLightweightTris(activeMesh, maxSimTris = 1150)
+                        val (simRigidTris, simMoving) = if (assemblyParts.isNotEmpty() && assemblyPreview != null) {
+                            buildSimGeometryFromAssembly(assemblyParts, assemblyPreview.centerMm)
+                        } else {
+                            Pair(buildSimLightweightTris(activeMesh, maxSimTris = 1150), emptyList())
+                        }
                         val maxSafeG = oneGStress.safetyFactor.coerceIn(1.2, 18.0)
                         val profile = TestedAirframeProfile(
                             sourceLabel = activeMesh.sourceLabel,
-                            simTris = simTris,
+                            simTris = simRigidTris,
                             halfSpanM = activeMesh.halfSpanM,
                             halfLenM = activeMesh.halfLenM,
                             spec = airframeSpec,
@@ -1329,7 +1988,10 @@ internal fun AirframeLabTab(
                             maxLevelSpeedMs = aeroResult.maxLevelSpeedMs,
                             topThrustLimitedSpeedMs = aeroResult.topThrustLimitedSpeedMs,
                             maxClimbRateMs = aeroResult.maxClimbRateMs,
-                            canSustainLevelFlight = aeroResult.canSustainLevelFlight
+                            canSustainLevelFlight = aeroResult.canSustainLevelFlight,
+                            movingSurfaces = simMoving,
+                            flapAreaM2 = activeFlapAreaM2,
+                            flapClBoostMax = activeFlapClBoostMax
                         )
                         onDeployToSim3D(profile)
                     },
@@ -1343,7 +2005,11 @@ internal fun AirframeLabTab(
                     Icon(Icons.Default.FlightTakeoff, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        text = if (isSynced) "Updated in 3D Sim • Open Flight Test" else "Deploy Tested Airframe → 3D Sim",
+                        text = run {
+                            val mv = assemblyPreview?.movingCount ?: 0
+                            val mvTag = if (mv > 0) " ($mv moving)" else ""
+                            if (isSynced) "Synced in 3D Sim$mvTag • Open Test" else "Deploy Airframe$mvTag → 3D Sim"
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
@@ -1362,7 +2028,8 @@ internal fun computeAirframeAero(
     frameType: FrameType,
     weather: FlightWeather,
     airspeedMs: Double,
-    aoaDeg: Double
+    aoaDeg: Double,
+    flapClBoost: Double = 0.0
 ): AeroResult {
     val b = (spec.wingspanMm / 1000.0).coerceAtLeast(0.15)
     val c = (spec.meanChordMm / 1000.0).coerceAtLeast(0.03)
@@ -1376,8 +2043,8 @@ internal fun computeAirframeAero(
     val eOswald = if (isWing) 0.78 else 0.83
     val sweepRad = Math.toRadians(spec.sweepDeg)
     val aSlope = (2.0 * PI * ar) / (2.0 + sqrt(4.0 + ar * ar * (1.0 + tan(sweepRad) * tan(sweepRad))))
-    val cl0 = if (isWing) 0.14 else 0.22
-    val clMax = if (isWing) 1.15 else 1.38
+    val cl0 = (if (isWing) 0.14 else 0.22) + flapClBoost * 0.55
+    val clMax = (if (isWing) 1.15 else 1.38) + flapClBoost
     val alphaStallDeg = Math.toDegrees((clMax - cl0) / aSlope.coerceAtLeast(1.0))
 
     val isStalled = aoaDeg > alphaStallDeg
@@ -1392,7 +2059,7 @@ internal fun computeAirframeAero(
         stallDragAdd = 0.038 * over
     }
 
-    val cd0 = if (isWing) 0.028 else 0.039
+    val cd0 = (if (isWing) 0.028 else 0.039) + flapClBoost * 0.085
     val cdi = (cl * cl) / (PI * eOswald * ar.coerceAtLeast(1.0))
     val cd = cd0 + cdi + stallDragAdd
     val fuselageParasiticArea = 0.0045
@@ -1885,8 +2552,8 @@ private fun buildMeshFromCadSilhouettes(
 
 // ======================= WATERTIGHT .STL / .OBJ CAD PARSER + SYMMETRY AUTO-ALIGN =======================
 
-private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String): AirframeMesh3D? {
-    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+internal fun readUriBytesLimited(context: Context, uri: Uri, maxBytes: Int = 32 * 1024 * 1024): ByteArray? {
+    return context.contentResolver.openInputStream(uri)?.use { input ->
         val bis = BufferedInputStream(input)
         val out = ByteArrayOutputStream()
         val buf = ByteArray(16384)
@@ -1895,11 +2562,15 @@ private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String
             val n = bis.read(buf)
             if (n <= 0) break
             total += n
-            if (total > 32 * 1024 * 1024) break
+            if (total > maxBytes) break
             out.write(buf, 0, n)
         }
         out.toByteArray()
-    } ?: return null
+    }
+}
+
+private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String): AirframeMesh3D? {
+    val bytes = readUriBytesLimited(context, uri, 32 * 1024 * 1024) ?: return null
 
     val lower = displayName.lowercase()
     val rawFloats = when {
@@ -2032,7 +2703,7 @@ private fun parseStlOrObjFromUri(context: Context, uri: Uri, displayName: String
     return finalizeAlignedMeshFromMillimeterTris(alignedMmTris, "3D CAD: $displayName")
 }
 
-private fun finalizeAlignedMeshFromMillimeterTris(
+internal fun finalizeAlignedMeshFromMillimeterTris(
     mmTris: List<MeshTri>,
     sourceLabel: String
 ): AirframeMesh3D {
@@ -2226,7 +2897,7 @@ private fun scaleImportedMesh(raw: AirframeMesh3D, spec: AirframeSpec): Airframe
     )
 }
 
-private fun decimateWatertightVertexCluster(
+internal fun decimateWatertightVertexCluster(
     rawFloats: FloatArray,
     minX: Float,
     minY: Float,
@@ -2331,7 +3002,7 @@ private fun decimateWatertightVertexCluster(
     return bestResult
 }
 
-private fun parseStlFloatArray(bytes: ByteArray): FloatArray {
+internal fun parseStlFloatArray(bytes: ByteArray): FloatArray {
     if (bytes.size < 84) return FloatArray(0)
     val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val triCount = bb.getInt(80)
@@ -2379,7 +3050,7 @@ private fun parseStlFloatArray(bytes: ByteArray): FloatArray {
     return FloatArray(usable) { coords[it] }
 }
 
-private fun parseObjFloatArray(bytes: ByteArray): FloatArray {
+internal fun parseObjFloatArray(bytes: ByteArray): FloatArray {
     val text = bytes.toString(Charsets.UTF_8)
     val verts = ArrayList<Vec3f>(4000)
     val coords = ArrayList<Float>(18000)
@@ -2575,7 +3246,8 @@ private fun DrawScope.drawAirframeLab3D(
     animPhase: Float,
     orbitYawDeg: Float,
     orbitPitchDeg: Float,
-    zoomScale: Float
+    zoomScale: Float,
+    selectedHingeM: Pair<Vec3f, Vec3f>? = null
 ) {
     val refScale = max(mesh.halfSpanM, mesh.halfLenM).coerceAtLeast(0.12f)
     val camDist = (refScale * 3.1f) / zoomScale.coerceIn(0.4f, 3.0f)
@@ -2665,6 +3337,9 @@ private fun DrawScope.drawAirframeLab3D(
 
         val baseColor = when (viewMode) {
             LabViewMode.MODEL -> when (t.partTag) {
+                4 -> Color(0xFF00E5FF) // Selected part highlight!
+                5 -> Color(0xFFFFCA28) // Wing flap control surface
+                3 -> Color(0xFFFF7043) // Moving elevon / aileron / rudder / prop
                 1 -> Color(0xFFD8E4F0)
                 2 -> Color(0xFFFFB74D)
                 else -> Color(0xFF42A5F5)
@@ -2716,6 +3391,17 @@ private fun DrawScope.drawAirframeLab3D(
         }
         drawPath(path, color = pt.fill)
         drawPath(path, color = pt.stroke, style = Stroke(width = if (showWireframe) 1.0f else 0.7f))
+    }
+
+    // 1b. Draw 3D Hinge Axis Line for selected moving control surface!
+    if (selectedHingeM != null) {
+        val hA = project(selectedHingeM.first)
+        val hB = project(selectedHingeM.second)
+        if (hA != null && hB != null) {
+            drawLine(Color(0xFFFF4081), hA.first, hB.first, strokeWidth = 3.2f, cap = StrokeCap.Round)
+            drawCircle(Color(0xFFFFEA00), radius = 4.5f, center = hA.first)
+            drawCircle(Color(0xFFFFEA00), radius = 4.5f, center = hB.first)
+        }
     }
 
     // 2. Draw CG Marker (Yellow) in MODEL mode
@@ -2772,7 +3458,7 @@ private fun DrawScope.drawAirframeLab3D(
     }
 }
 
-private fun resolveUriDisplayName(context: Context, uri: Uri): String {
+internal fun resolveUriDisplayName(context: Context, uri: Uri): String {
     return runCatching {
         context.contentResolver.query(uri, null, null, null, null)?.use { c ->
             val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)

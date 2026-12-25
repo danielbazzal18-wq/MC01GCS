@@ -258,8 +258,10 @@ internal fun Sim3DTab(
     var showCameraFov by remember { mutableStateOf(true) }
     var virtualTarget by remember { mutableStateOf(VirtualTargetState()) }
 
-    // Optional Wing Flaps
-    var wingFlapsEnabled by remember { mutableStateOf(false) }
+    // Optional Wing Flaps (auto-enabled when deployed tested airframe includes added wing flaps!)
+    var wingFlapsEnabled by remember(testedAirframe?.sourceLabel) {
+        mutableStateOf((testedAirframe?.flapClBoostMax ?: 0.0) > 0.0)
+    }
     var flapDeployPct by remember { mutableFloatStateOf(0f) }
 
     // 3D Terrain & Weather Overlay toggles
@@ -960,9 +962,14 @@ internal fun Sim3DTab(
                 val isWing = latestFrame == FrameType.FLYING_WING
                 val eOsw = if (isWing) 0.78 else 0.83
                 val cd0 = if (isWing) 0.028 else 0.039
-                val clMax = if (isWing) 1.15 else 1.38
+                val activeFlapBoost = if (latestFlapsEnabled && testedAf.flapClBoostMax > 0.0) {
+                    testedAf.flapClBoostMax * (latestFlapPct.toDouble() / 100.0)
+                } else {
+                    0.0
+                }
+                val clMax = (if (isWing) 1.15 else 1.38) + activeFlapBoost
                 val clNow = ((weightN * curBankNz) / (qNow * sArea).coerceAtLeast(1e-4)).coerceAtMost(clMax * 1.15)
-                val cdNow = cd0 + (clNow * clNow) / (PI * eOsw * ar) + if (cur.stallActive) 0.14 else 0.0
+                val cdNow = cd0 + activeFlapBoost * 0.085 + (clNow * clNow) / (PI * eOsw * ar) + if (cur.stallActive) 0.14 else 0.0
                 val dragN = qNow * (sArea * cdNow + 0.0045)
                 val gravCompN = weightN * sin(cur.pitchRad.toDouble())
 
@@ -1020,13 +1027,21 @@ internal fun Sim3DTab(
 
             // Evaluate aerodynamic stall condition BEFORE control surface mixing so stalling breaks control authority!
             val rawBaseStallMs = testedAf?.stallSpeedMs ?: if (latestFrame.isMultirotor) 0.0 else 9.0
+            // Deployed wing flaps raise CLmax -> genuinely lowers Vstall!
+            val flapStallScale = if (testedAf != null && latestFlapsEnabled && latestFlapPct > 1f && testedAf.flapClBoostMax > 0.0) {
+                val baseClMax = if (latestFrame == FrameType.FLYING_WING) 1.15 else 1.38
+                val boost = testedAf.flapClBoostMax * (latestFlapPct.toDouble() / 100.0)
+                sqrt(baseClMax / (baseClMax + boost))
+            } else {
+                1.0
+            }
             // High T/W powered propwash/thrust-vectoring offers modest stall margin under throttle, disappearing immediately at MOTOR CUT!
             val poweredStallRelief = if (testedAf != null && !nextMotorCut && liveThrottlePct >= 70 && testedAf.thrustToWeight > 0.9) {
                 (1.0 - ((testedAf.thrustToWeight - 0.9) * 0.10 * (liveThrottlePct / 100.0)).coerceIn(0.0, 0.14))
             } else {
                 1.0
             }
-            val baseStallSpeedMs = rawBaseStallMs * poweredStallRelief
+            val baseStallSpeedMs = rawBaseStallMs * flapStallScale * poweredStallRelief
             val prevBankNz = if (latestFrame.isMultirotor) 1.0 else (1.0 / cos(cur.rollRad.toDouble()).coerceAtLeast(0.25)).coerceIn(1.0, 4.5)
             val stallSpeedEntry = baseStallSpeedMs * sqrt(prevBankNz)
             val nextStallActive = if (!latestFrame.isMultirotor && baseStallSpeedMs > 0.0) {
@@ -1358,7 +1373,7 @@ internal fun Sim3DTab(
                 headwindKmh = legWind.headwindKmh.toFloat(),
                 pitchRad = newPitch,
                 rollRad = newRoll,
-                rotorSpinRad = (cur.rotorSpinRad + dt * 22f) % (2f * PI.toFloat()),
+                rotorSpinRad = (cur.rotorSpinRad + dt * if (nextMotorCut) 0f else (6f + 24f * (liveThrottlePct / 100f))) % (2f * PI.toFloat()),
                 simTimeSec = simT,
                 targetWpIdx = nextTargetIdx,
                 distToTargetM = newDistWp,
@@ -1536,6 +1551,7 @@ internal fun Sim3DTab(
                             reliefScale = demReliefScale,
                             flight = flight,
                             showWingFlaps = wingFlapsEnabled,
+                            flapDeployPct = flapDeployPct,
                             camMode = camMode,
                             orbitYawDeg = orbitYawDeg,
                             orbitPitchDeg = orbitPitchDeg,
@@ -2334,6 +2350,14 @@ internal fun Sim3DTab(
                                             fontSize = 10.sp,
                                             maxLines = 1
                                         )
+                                        if (testedAirframe.movingSurfaces.isNotEmpty()) {
+                                            Text(
+                                                text = "Live 3D Hinges: ${testedAirframe.movingSurfaces.joinToString(", ") { it.role.shortLabel }}",
+                                                fontSize = 9.sp,
+                                                color = Color(0xFFFFCA28),
+                                                maxLines = 1
+                                            )
+                                        }
                                         Text(
                                             text = "Vstall ${fmt(testedAirframe.stallSpeedMs, 1)} • Vmax ${fmt(if (testedAirframe.canSustainLevelFlight) testedAirframe.maxLevelSpeedMs else testedAirframe.topThrustLimitedSpeedMs, 1)} m/s • Peak ${fmt(flight.peakLoadG.toDouble(), 1)}G / ${fmt(testedAirframe.maxSafeG, 1)}G",
                                             fontSize = 10.sp,
@@ -2758,6 +2782,7 @@ private fun DrawScope.drawSim3DScene(
     reliefScale: Float,
     flight: SimFlightState,
     showWingFlaps: Boolean,
+    flapDeployPct: Float = 0f,
     camMode: SimCamMode,
     orbitYawDeg: Float,
     orbitPitchDeg: Float,
@@ -3368,29 +3393,40 @@ private fun DrawScope.drawSim3DScene(
         return planeVisPos + Vec3(wx, wy, wz)
     }
 
-    if (testedAirframe != null && testedAirframe.simTris.isNotEmpty() && frameType != FrameType.QUADROTOR) {
+    if (testedAirframe != null && (testedAirframe.simTris.isNotEmpty() || testedAirframe.movingSurfaces.isNotEmpty()) && frameType != FrameType.QUADROTOR) {
         val refHalf = max(testedAirframe.halfSpanM, testedAirframe.halfLenM).coerceAtLeast(0.12f)
         val meshWorldScale = 8.4f / refHalf
         val lightDir = Vec3(0.42f, 0.85f, 0.35f).normalized()
         val flexRatio = (flight.liveLoadG / testedAirframe.maxSafeG.toFloat().coerceAtLeast(1.5f)).coerceIn(0f, 1.4f)
         val wingFlexUnits = (flexRatio * 0.95f).coerceIn(0f, 1.4f)
 
-        val simTris = ArrayList<SimCadTri>(testedAirframe.simTris.size)
-        for (tri in testedAirframe.simTris) {
-            fun xform(v: Vec3f): Vec3 {
-                val sf = (abs(v.x) / testedAirframe.halfSpanM.coerceAtLeast(0.08f)).coerceIn(0f, 1.2f)
-                val flexY = wingFlexUnits * sf * sf
-                return localToWorld(v.x * meshWorldScale, v.y * meshWorldScale + flexY, v.z * meshWorldScale)
-            }
-            val wa = xform(tri.a)
-            val wb = xform(tri.b)
-            val wc = xform(tri.c)
-            val pa = project(wa) ?: continue
-            val pb = project(wb) ?: continue
-            val pc = project(wc) ?: continue
+        val totalEstTris = testedAirframe.simTris.size + testedAirframe.movingSurfaces.sumOf { it.tris.size }
+        val simTris = ArrayList<SimCadTri>(totalEstTris)
 
+        fun xformRigid(v: Vec3f): Vec3 {
+            val sf = (abs(v.x) / testedAirframe.halfSpanM.coerceAtLeast(0.08f)).coerceIn(0f, 1.2f)
+            val flexY = wingFlexUnits * sf * sf
+            return localToWorld(v.x * meshWorldScale, v.y * meshWorldScale + flexY, v.z * meshWorldScale)
+        }
+
+        fun pushProjectedTri(wa: Vec3, wb: Vec3, wc: Vec3, baseCol: Color) {
+            val pa = project(wa) ?: return
+            val pb = project(wb) ?: return
+            val pc = project(wc) ?: return
             val n = (wb - wa).cross(wc - wa).normalized()
             val shade = (0.38f + 0.62f * abs(n.dot(lightDir))).coerceIn(0.30f, 1.0f)
+            val shaded = Color(
+                red = (baseCol.red * shade).coerceIn(0f, 1f),
+                green = (baseCol.green * shade).coerceIn(0f, 1f),
+                blue = (baseCol.blue * shade).coerceIn(0f, 1f),
+                alpha = 0.97f
+            )
+            val depth = (pa.depth + pb.depth + pc.depth) / 3f
+            simTris.add(SimCadTri(Offset(pa.x, pa.y), Offset(pb.x, pb.y), Offset(pc.x, pc.y), depth, shaded))
+        }
+
+        // 1. Rigid body triangles
+        for (tri in testedAirframe.simTris) {
             val baseCol = when {
                 flight.detectStage == SimDetectStage.STALL_CRASH || flight.stallActive || flight.isOverGWarning -> Color(0xFFEF5350)
                 flight.isStallWarning -> Color(0xFFFFA726)
@@ -3399,15 +3435,45 @@ private fun DrawScope.drawSim3DScene(
                 tri.partTag == 2 -> Color(0xFFFFB74D)
                 else -> Color(0xFF42A5F5)
             }
-            val shaded = Color(
-                red = (baseCol.red * shade).coerceIn(0f, 1f),
-                green = (baseCol.green * shade).coerceIn(0f, 1f),
-                blue = (baseCol.blue * shade).coerceIn(0f, 1f),
-                alpha = 0.96f
-            )
-            val depth = (pa.depth + pb.depth + pc.depth) / 3f
-            simTris.add(SimCadTri(Offset(pa.x, pa.y), Offset(pb.x, pb.y), Offset(pc.x, pc.y), depth, shaded))
+            pushProjectedTri(xformRigid(tri.a), xformRigid(tri.b), xformRigid(tri.c), baseCol)
         }
+
+        // 2. Live Hinged Moving Surfaces (rotated in real-time from CH2/CH3/CH4/CH5/Flaps/Throttle!)
+        val ch2Norm = ((flight.ch2Pwm - 1500f) / 500f).coerceIn(-1f, 1f)
+        val ch3Norm = ((flight.ch3Pwm - 1500f) / 500f).coerceIn(-1f, 1f)
+        val ch4Norm = ((flight.ch4Pwm - 1500f) / 500f).coerceIn(-1f, 1f)
+        val flapNorm = if (showWingFlaps) (flapDeployPct / 100f).coerceIn(0f, 1f) else 0f
+
+        for (surf in testedAirframe.movingSurfaces) {
+            val angleRad = when (surf.role) {
+                ControlSurfaceRole.PROPELLER -> flight.rotorSpinRad
+                ControlSurfaceRole.LEFT_ELEVON -> ch2Norm * surf.maxDeflectRad
+                ControlSurfaceRole.RIGHT_ELEVON -> ch3Norm * surf.maxDeflectRad
+                ControlSurfaceRole.LEFT_AILERON -> ch2Norm * surf.maxDeflectRad
+                ControlSurfaceRole.RIGHT_AILERON -> -ch2Norm * surf.maxDeflectRad
+                ControlSurfaceRole.ELEVATOR -> ch3Norm * surf.maxDeflectRad
+                ControlSurfaceRole.RUDDER -> ch4Norm * surf.maxDeflectRad
+                ControlSurfaceRole.LEFT_FLAP, ControlSurfaceRole.RIGHT_FLAP -> flapNorm * surf.maxDeflectRad
+                ControlSurfaceRole.FIXED -> 0f
+            } * if (surf.invertDeflect && surf.role != ControlSurfaceRole.PROPELLER) -1f else 1f
+
+            val surfCol = when (surf.role) {
+                ControlSurfaceRole.LEFT_ELEVON, ControlSurfaceRole.LEFT_AILERON -> Color(0xFFFF7043)
+                ControlSurfaceRole.RIGHT_ELEVON, ControlSurfaceRole.RIGHT_AILERON -> Color(0xFF66BB6A)
+                ControlSurfaceRole.LEFT_FLAP, ControlSurfaceRole.RIGHT_FLAP -> Color(0xFFFFCA28)
+                ControlSurfaceRole.ELEVATOR, ControlSurfaceRole.RUDDER -> Color(0xFFFFAB40)
+                ControlSurfaceRole.PROPELLER -> if (flight.motorCutActive) Color(0xFF90A4AE) else Color(0xFFFFEE58)
+                ControlSurfaceRole.FIXED -> Color(0xFF42A5F5)
+            }
+
+            for (tri in surf.tris) {
+                val ra = rotateAroundAxis(tri.a, surf.hingePivot, surf.hingeAxis, angleRad)
+                val rb = rotateAroundAxis(tri.b, surf.hingePivot, surf.hingeAxis, angleRad)
+                val rc = rotateAroundAxis(tri.c, surf.hingePivot, surf.hingeAxis, angleRad)
+                pushProjectedTri(xformRigid(ra), xformRigid(rb), xformRigid(rc), surfCol)
+            }
+        }
+
         simTris.sortByDescending { it.depth }
         for (st in simTris) {
             val path = Path().apply {
