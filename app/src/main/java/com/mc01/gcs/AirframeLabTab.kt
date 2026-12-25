@@ -654,18 +654,23 @@ internal fun AirframeLabTab(
             processingLabel = "Assembling ${uris.size} STL/OBJ part(s)..."
             onStatus("Importing & assembling ${uris.size} 3D CAD part(s)...")
             Thread {
-                val res = runCatching { importAssemblyPartsFromUris(context, uris, reuseAlign) }.getOrNull()
+                val outcome = try {
+                    importAssemblyPartsFromUris(context, uris, reuseAlign)
+                } catch (t: Throwable) {
+                    ImportAssemblyOutcome(emptyList(), reuseAlign, t.message ?: t.javaClass.simpleName)
+                }
                 mainHandler.post {
                     isProcessingCad = false
-                    if (res != null) {
-                        val (newParts, align) = res
+                    if (outcome.parts.isNotEmpty()) {
+                        val newParts = outcome.parts
+                        val align = outcome.alignment
                         val combined = if (isAppend) assemblyParts + newParts else newParts
                         val selId = newParts.firstOrNull()?.id ?: combined.firstOrNull()?.id
-                        val labelTxt = if (combined.size == 1) combined.first().name else "${combined.size} STL parts assembled"
+                        val labelTxt = if (combined.size == 1) combined.first().name else "${combined.size} CAD parts assembled"
                         onCadLabStateChange(
-                            CadLabState(
+                            cadLabState.copy(
                                 topPicName = labelTxt,
-                                sidePicName = "Multi-Part STL",
+                                sidePicName = "3D Assembly",
                                 topSil = null,
                                 sideSil = null,
                                 importedRawMesh = null,
@@ -679,7 +684,7 @@ internal fun AirframeLabTab(
                             rightSubTab = 1 // Jump straight to Parts workshop so user can inspect & bind moving parts!
                         }
                     } else {
-                        onStatus("Failed to import STL/OBJ — verify valid binary/ASCII .STL or .OBJ files")
+                        onStatus("Import failed: ${outcome.errorReason ?: "invalid STL/OBJ file"}")
                     }
                 }
             }.start()
@@ -1039,7 +1044,7 @@ internal fun AirframeLabTab(
                                     modifier = Modifier.weight(1.25f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Upload STL Part(s)", fontSize = 10.sp, maxLines = 1)
+                                    Text("Upload STL / OBJ", fontSize = 10.sp, maxLines = 1)
                                 }
                                 FilledTonalButton(
                                     onClick = {
@@ -1294,7 +1299,7 @@ internal fun AirframeLabTab(
                                     modifier = Modifier.weight(1f).height(32.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
-                                    Text(if (assemblyParts.isEmpty()) "Upload STL Part(s)" else "+ Add STL Part(s)", fontSize = 10.sp, maxLines = 1)
+                                    Text(if (assemblyParts.isEmpty()) "Upload STL / OBJ" else "+ Add STL / OBJ", fontSize = 10.sp, maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -3385,15 +3390,15 @@ internal fun parseObjFloatArray(bytes: ByteArray): FloatArray {
     val coords = ArrayList<Float>(18000)
     for (line in text.lineSequence()) {
         val t = line.trim()
-        if (t.startsWith("v ")) {
+        if ((t.startsWith("v ") || t.startsWith("v\t") || t.startsWith("V ") || t.startsWith("V\t"))) {
             val p = t.split(Regex("\\s+"))
             if (p.size >= 4) {
                 val x = p[1].toFloatOrNull() ?: continue
                 val y = p[2].toFloatOrNull() ?: continue
                 val z = p[3].toFloatOrNull() ?: continue
-                verts.add(Vec3f(x, y, z))
+                if (x.isFinite() && y.isFinite() && z.isFinite()) verts.add(Vec3f(x, y, z))
             }
-        } else if (t.startsWith("f ")) {
+        } else if (t.startsWith("f ") || t.startsWith("f\t") || t.startsWith("F ") || t.startsWith("F\t")) {
             val p = t.split(Regex("\\s+")).drop(1)
             val idxs = p.mapNotNull { tok ->
                 val rawIdx = tok.substringBefore("/").toIntOrNull() ?: return@mapNotNull null

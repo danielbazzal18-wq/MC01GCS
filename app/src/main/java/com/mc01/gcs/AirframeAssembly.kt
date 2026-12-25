@@ -3,9 +3,13 @@ package com.mc01.gcs
 import android.content.Context
 import android.net.Uri
 import com.mc01.gcs.api.AirframeSpec
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.Charset
 import java.util.UUID
 import kotlin.math.*
 
@@ -253,24 +257,363 @@ private fun guessPartTag(name: String, role: ControlSurfaceRole, centerXmm: Floa
     }
 }
 
+internal data class ImportAssemblyOutcome(
+    val parts: List<AssemblyPart>,
+    val alignment: AssemblyAlignment?,
+    val errorReason: String? = null
+)
+
+private class PrimitiveFloatBuffer(initialCapacity: Int = 4096) {
+    var data: FloatArray = FloatArray(initialCapacity.coerceAtLeast(64))
+        private set
+    var size: Int = 0
+        private set
+
+    fun add(v: Float) {
+        if (size >= data.size) {
+            val nextCap = (data.size.toLong() * 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            data = data.copyOf(nextCap)
+        }
+        data[size++] = v
+    }
+
+    fun addTri(ax: Float, ay: Float, az: Float, bx: Float, by: Float, bz: Float, cx: Float, cy: Float, cz: Float) {
+        val need = size + 9
+        if (need > data.size) {
+            var nextCap = data.size
+            while (nextCap < need) nextCap *= 2
+            data = data.copyOf(nextCap)
+        }
+        val d = data
+        var s = size
+        d[s++] = ax; d[s++] = ay; d[s++] = az
+        d[s++] = bx; d[s++] = by; d[s++] = bz
+        d[s++] = cx; d[s++] = cy; d[s++] = cz
+        size = s
+    }
+
+    fun toTrimmedArray(): FloatArray = if (size == data.size) data else data.copyOf(size)
+}
+
+private fun detectTextCharset(head: ByteArray, len: Int): Pair<Charset, Int> {
+    if (len >= 3 && (head[0].toInt() and 0xFF) == 0xEF && (head[1].toInt() and 0xFF) == 0xBB && (head[2].toInt() and 0xFF) == 0xBF) {
+        return Pair(Charsets.UTF_8, 3)
+    }
+    if (len >= 2 && (head[0].toInt() and 0xFF) == 0xFF && (head[1].toInt() and 0xFF) == 0xFE) {
+        return Pair(Charsets.UTF_16LE, 2)
+    }
+    if (len >= 2 && (head[0].toInt() and 0xFF) == 0xFE && (head[1].toInt() and 0xFF) == 0xFF) {
+        return Pair(Charsets.UTF_16BE, 2)
+    }
+    // Check UTF-16 without BOM (lots of 0x00 bytes on alternating positions)
+    if (len >= 32) {
+        var zeroEven = 0; var zeroOdd = 0
+        val n = min(len, 256)
+        var i = 0
+        while (i + 1 < n) {
+            if (head[i].toInt() == 0) zeroEven++
+            if (head[i + 1].toInt() == 0) zeroOdd++
+            i += 2
+        }
+        if (zeroOdd > n / 4 && zeroEven < n / 16) return Pair(Charsets.UTF_16LE, 0)
+        if (zeroEven > n / 4 && zeroOdd < n / 16) return Pair(Charsets.UTF_16BE, 0)
+    }
+    return Pair(Charsets.UTF_8, 0)
+}
+
+private fun looksLikeObjText(sample: String): Boolean {
+    var vHits = 0
+    var fHits = 0
+    var headerHits = 0
+    for (rawLine in sample.lineSequence()) {
+        val t = rawLine.trimStart()
+        if (t.isEmpty()) continue
+        if (t.startsWith("mtllib", ignoreCase = true) || t.startsWith("usemtl", ignoreCase = true) || t.startsWith("# Blender") || t.startsWith("# Wavefront")) {
+            headerHits++
+        }
+        if (t.length >= 2) {
+            val c0 = t[0]
+            val c1 = t[1]
+            if ((c0 == 'v' || c0 == 'V') && (c1 == ' ' || c1 == '	')) vHits++
+            else if ((c0 == 'f' || c0 == 'F') && (c1 == ' ' || c1 == '	')) fHits++
+        }
+        if (vHits >= 3 || (vHits >= 1 && fHits >= 1) || headerHits >= 1) return true
+    }
+    return false
+}
+
+private fun looksLikeAsciiStlText(sample: String): Boolean {
+    val lower = sample.lowercase()
+    return lower.contains("facet normal") || (lower.contains("solid") && lower.contains("vertex "))
+}
+
+private fun splitWhitespaceTokens(line: String, startIdx: Int, out: MutableList<String>) {
+    out.clear()
+    val n = line.length
+    var i = startIdx
+    while (i < n) {
+        while (i < n && line[i] <= ' ') i++
+        if (i >= n || line[i] == '#') break
+        val tokStart = i
+        while (i < n && line[i] > ' ' && line[i] != '#') i++
+        out.add(line.substring(tokStart, i))
+    }
+}
+
+private fun parseObjVertexIndex(tok: String, vertCount: Int): Int {
+    val slash = tok.indexOf('/')
+    val numStr = if (slash >= 0) tok.substring(0, slash) else tok
+    val rawIdx = numStr.toIntOrNull() ?: return -1
+    val resolved = if (rawIdx < 0) vertCount + rawIdx else rawIdx - 1
+    return if (resolved in 0 until vertCount) resolved else -1
+}
+
+private data class ObjParseResult(
+    val groups: List<Pair<String, FloatArray>>,
+    val vertCount: Int,
+    val faceLines: Int
+)
+
+private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String): ObjParseResult? {
+    // Detect encoding from the first 512 bytes
+    val probe = ByteArray(512)
+    val probeLen = context.contentResolver.openInputStream(uri)?.use { it.read(probe) } ?: return null
+    if (probeLen <= 0) return null
+    val (charset, bomSkip) = detectTextCharset(probe, probeLen)
+
+    fun runPass(preloadedVerts: FloatArray?): ObjParseResult {
+        val vx = PrimitiveFloatBuffer(8192)
+        val vy = PrimitiveFloatBuffer(8192)
+        val vz = PrimitiveFloatBuffer(8192)
+        val preVertCount = (preloadedVerts?.size ?: 0) / 3
+
+        val groupOrder = ArrayList<String>(8)
+        val groupMap = LinkedHashMap<String, PrimitiveFloatBuffer>(8)
+        var currentGroup = baseName
+        var currentBuf: PrimitiveFloatBuffer? = null
+        var faceLines = 0
+        var totalTris = 0
+        val maxTotalTris = 320_000
+        val tokens = ArrayList<String>(16)
+
+        fun getOrCreateBuf(gName: String): PrimitiveFloatBuffer {
+            return groupMap.getOrPut(gName) {
+                groupOrder.add(gName)
+                PrimitiveFloatBuffer(4096)
+            }
+        }
+
+        context.contentResolver.openInputStream(uri)?.use { rawIn ->
+            val bis = BufferedInputStream(rawIn, 32768)
+            if (bomSkip > 0) bis.skip(bomSkip.toLong())
+            BufferedReader(InputStreamReader(bis, charset), 32768).use { reader ->
+                var pending = StringBuilder()
+                while (true) {
+                    val rawLine = reader.readLine() ?: break
+                    val trimmedEnd = rawLine.trimEnd()
+                    // Handle OBJ backslash line continuation
+                    if (trimmedEnd.endsWith('\\')) {
+                        pending.append(trimmedEnd, 0, trimmedEnd.length - 1).append(' ')
+                        continue
+                    }
+                    val fullLine = if (pending.isNotEmpty()) {
+                        pending.append(trimmedEnd)
+                        val s = pending.toString()
+                        pending.setLength(0)
+                        s
+                    } else {
+                        trimmedEnd
+                    }
+
+                    // Skip leading whitespace & BOM
+                    var p = 0
+                    val len = fullLine.length
+                    while (p < len && (fullLine[p] <= ' ' || fullLine[p] == '﻿')) p++
+                    if (p >= len || fullLine[p] == '#') continue
+
+                    val c0 = fullLine[p]
+                    val c1 = if (p + 1 < len) fullLine[p + 1] else ' '
+
+                    // Vertex: "v x y z" (space OR tab separated!)
+                    if ((c0 == 'v' || c0 == 'V') && (c1 == ' ' || c1 == '	')) {
+                        if (preloadedVerts == null) {
+                            splitWhitespaceTokens(fullLine, p + 1, tokens)
+                            if (tokens.size >= 3) {
+                                val x = tokens[0].toFloatOrNull()
+                                val y = tokens[1].toFloatOrNull()
+                                val z = tokens[2].toFloatOrNull()
+                                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
+                                    vx.add(x); vy.add(y); vz.add(z)
+                                }
+                            }
+                        }
+                    } else if ((c0 == 'o' || c0 == 'O' || c0 == 'g' || c0 == 'G') && (c1 == ' ' || c1 == '	')) {
+                        val rawG = fullLine.substring(p + 1).substringBefore('#').trim()
+                        if (rawG.isNotEmpty()) {
+                            currentGroup = rawG
+                            currentBuf = null
+                        }
+                    } else if ((c0 == 'f' || c0 == 'F') && (c1 == ' ' || c1 == '	')) {
+                        faceLines++
+                        if (totalTris >= maxTotalTris) continue
+                        val vCount = if (preloadedVerts != null) preVertCount else vx.size
+                        if (vCount < 3) continue
+                        splitWhitespaceTokens(fullLine, p + 1, tokens)
+                        if (tokens.size < 3) continue
+
+                        val i0 = parseObjVertexIndex(tokens[0], vCount)
+                        if (i0 < 0) continue
+                        var prevIdx = parseObjVertexIndex(tokens[1], vCount)
+                        if (prevIdx < 0) continue
+
+                        val buf = currentBuf ?: getOrCreateBuf(currentGroup).also { currentBuf = it }
+                        val ax: Float; val ay: Float; val az: Float
+                        if (preloadedVerts != null) {
+                            ax = preloadedVerts[i0 * 3]; ay = preloadedVerts[i0 * 3 + 1]; az = preloadedVerts[i0 * 3 + 2]
+                        } else {
+                            ax = vx.data[i0]; ay = vy.data[i0]; az = vz.data[i0]
+                        }
+
+                        for (k in 2 until tokens.size) {
+                            val curIdx = parseObjVertexIndex(tokens[k], vCount)
+                            if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
+                                val bx: Float; val by: Float; val bz: Float
+                                val cx: Float; val cy: Float; val cz: Float
+                                if (preloadedVerts != null) {
+                                    bx = preloadedVerts[prevIdx * 3]; by = preloadedVerts[prevIdx * 3 + 1]; bz = preloadedVerts[prevIdx * 3 + 2]
+                                    cx = preloadedVerts[curIdx * 3]; cy = preloadedVerts[curIdx * 3 + 1]; cz = preloadedVerts[curIdx * 3 + 2]
+                                } else {
+                                    bx = vx.data[prevIdx]; by = vy.data[prevIdx]; bz = vz.data[prevIdx]
+                                    cx = vx.data[curIdx]; cy = vy.data[curIdx]; cz = vz.data[curIdx]
+                                }
+                                buf.addTri(ax, ay, az, bx, by, bz, cx, cy, cz)
+                                totalTris++
+                                prevIdx = curIdx
+                                if (totalTris >= maxTotalTris) break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val finalVertCount = if (preloadedVerts != null) preVertCount else vx.size
+        val nonEmpty = groupOrder.mapNotNull { gName ->
+            val b = groupMap[gName] ?: return@mapNotNull null
+            if (b.size >= 9) Pair(gName, b.toTrimmedArray()) else null
+        }
+
+        // If OBJ has 2..16 named groups, keep them as separate assembly parts; otherwise merge into one clean part!
+        val outGroups = if (nonEmpty.size in 2..16) {
+            nonEmpty
+        } else if (nonEmpty.size == 1) {
+            listOf(Pair(baseName, nonEmpty.first().second))
+        } else if (nonEmpty.size > 16) {
+            val totalFloats = nonEmpty.sumOf { it.second.size }
+            val merged = FloatArray(totalFloats)
+            var off = 0
+            for ((_, arr) in nonEmpty) {
+                System.arraycopy(arr, 0, merged, off, arr.size)
+                off += arr.size
+            }
+            listOf(Pair(baseName, merged))
+        } else {
+            emptyList()
+        }
+
+        // If pass 1 had vertices & faces but 0 output triangles (faces appeared before vertices in file), run pass 2!
+        if (outGroups.isEmpty() && preloadedVerts == null && vx.size >= 3 && faceLines > 0) {
+            val allVerts = FloatArray(vx.size * 3)
+            for (i in 0 until vx.size) {
+                allVerts[i * 3] = vx.data[i]
+                allVerts[i * 3 + 1] = vy.data[i]
+                allVerts[i * 3 + 2] = vz.data[i]
+            }
+            return runPass(allVerts)
+        }
+        return ObjParseResult(outGroups, finalVertCount, faceLines)
+    }
+
+    return runPass(null)
+}
+
+private fun loadPartsFromSingleUri(
+    context: Context,
+    uri: Uri,
+    displayName: String
+): Pair<List<Pair<String, FloatArray>>, String?> {
+    val cleanBase = displayName.substringBeforeLast(".").ifBlank { "airframe" }
+    val lower = displayName.lowercase().trim()
+
+    // Sniff the first 4 KB to auto-detect OBJ vs ASCII STL vs Binary STL (independent of filename quirks!)
+    val head = ByteArray(4096)
+    val headLen = context.contentResolver.openInputStream(uri)?.use { it.read(head) }
+        ?: return Pair(emptyList(), "Could not open file $displayName")
+    if (headLen <= 0) return Pair(emptyList(), "File $displayName is empty")
+
+    val (charset, bomSkip) = detectTextCharset(head, headLen)
+    val sampleText = runCatching {
+        String(head, bomSkip, (headLen - bomSkip).coerceAtLeast(0), charset)
+    }.getOrDefault("")
+
+    val preferObj = lower.endsWith(".obj") || lower.endsWith(".obj.txt") ||
+        (!looksLikeAsciiStlText(sampleText) && looksLikeObjText(sampleText))
+
+    if (preferObj) {
+        val objRes = streamParseObjFromUri(context, uri, cleanBase)
+        if (objRes != null && objRes.groups.isNotEmpty()) {
+            return Pair(objRes.groups, null)
+        }
+        // Fallback: maybe it was actually an STL renamed .obj
+        val bytes = readUriBytesLimited(context, uri, maxBytes = 48 * 1024 * 1024)
+        if (bytes != null) {
+            val stlFloats = parseStlFloatArray(bytes)
+            if (stlFloats.size >= 9) return Pair(listOf(Pair(cleanBase, stlFloats)), null)
+        }
+        val detail = if (objRes != null) {
+            "OBJ $displayName has ${objRes.vertCount} vertices and ${objRes.faceLines} face lines (0 valid triangles)"
+        } else {
+            "Could not parse OBJ $displayName"
+        }
+        return Pair(emptyList(), detail)
+    } else {
+        val bytes = readUriBytesLimited(context, uri, maxBytes = 48 * 1024 * 1024)
+            ?: return Pair(emptyList(), "Could not read $displayName")
+        val stlFloats = parseStlFloatArray(bytes)
+        if (stlFloats.size >= 9) {
+            return Pair(listOf(Pair(cleanBase, stlFloats)), null)
+        }
+        // Fallback: Android picker omitted .obj extension -> try streaming OBJ parser!
+        val objRes = streamParseObjFromUri(context, uri, cleanBase)
+        if (objRes != null && objRes.groups.isNotEmpty()) {
+            return Pair(objRes.groups, null)
+        }
+        return Pair(emptyList(), "Unrecognized 3D mesh in $displayName (expected Binary/ASCII .STL or Wavefront .OBJ)")
+    }
+}
+
 internal fun importAssemblyPartsFromUris(
     context: Context,
     uris: List<Uri>,
     existingAlignment: AssemblyAlignment?
-): Pair<List<AssemblyPart>, AssemblyAlignment>? {
-    if (uris.isEmpty()) return null
+): ImportAssemblyOutcome {
+    if (uris.isEmpty()) return ImportAssemblyOutcome(emptyList(), existingAlignment, "No files selected")
 
-    // 1. Read every selected STL / OBJ into raw float arrays
+    // 1. Read every selected STL / OBJ with content sniffing + streaming OBJ support
     val rawParts = ArrayList<Pair<String, FloatArray>>(uris.size)
+    var lastErr: String? = null
     for (uri in uris) {
         val name = resolveUriDisplayName(context, uri)
-        val bytes = readUriBytesLimited(context, uri, maxBytes = 32 * 1024 * 1024) ?: continue
-        val floats = if (name.lowercase().endsWith(".obj")) parseObjFloatArray(bytes) else parseStlFloatArray(bytes)
-        if (floats.size >= 9) {
-            rawParts.add(Pair(name, floats))
+        val (loaded, err) = loadPartsFromSingleUri(context, uri, name)
+        if (loaded.isNotEmpty()) {
+            rawParts.addAll(loaded)
+        } else if (err != null) {
+            lastErr = err
         }
     }
-    if (rawParts.isEmpty()) return null
+    if (rawParts.isEmpty()) {
+        return ImportAssemblyOutcome(emptyList(), existingAlignment, lastErr ?: "No valid 3D triangles found")
+    }
 
     // 2. Compute or reuse shared CAD assembly alignment so multi-part CAD exports stay assembled!
     val alignment = existingAlignment ?: run {
@@ -278,7 +621,7 @@ internal fun importAssemblyPartsFromUris(
         var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
         var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
         val totalFloats = rawParts.sumOf { it.second.size }
-        val combinedSample = ArrayList<Float>(min(totalFloats, 180_000))
+        val combinedSample = PrimitiveFloatBuffer(min(totalFloats, 180_000))
         val sampleStrideTris = max(1, (totalFloats / 9) / 18_000)
 
         for ((_, arr) in rawParts) {
@@ -294,7 +637,11 @@ internal fun importAssemblyPartsFromUris(
             var t = 0
             while (t < nTris) {
                 val base = t * 9
-                for (k in 0..8) combinedSample.add(arr[base + k])
+                combinedSample.addTri(
+                    arr[base], arr[base + 1], arr[base + 2],
+                    arr[base + 3], arr[base + 4], arr[base + 5],
+                    arr[base + 6], arr[base + 7], arr[base + 8]
+                )
                 t += sampleStrideTris
             }
         }
@@ -311,7 +658,7 @@ internal fun importAssemblyPartsFromUris(
             else -> 1f
         }
 
-        val sampleArr = FloatArray(combinedSample.size) { combinedSample[it] }
+        val sampleArr = combinedSample.toTrimmedArray()
         val decimated = decimateWatertightVertexCluster(sampleArr, minX, minY, minZ, maxExt, targetMaxTris = 2200)
 
         val upAxis = when {
@@ -480,7 +827,7 @@ internal fun importAssemblyPartsFromUris(
         )
     }
 
-    return Pair(builtParts, alignment)
+    return ImportAssemblyOutcome(builtParts, alignment, null)
 }
 
 // ======================= PROCEDURAL WATERTIGHT FLAP / CONTROL SURFACE BUILDER =======================
