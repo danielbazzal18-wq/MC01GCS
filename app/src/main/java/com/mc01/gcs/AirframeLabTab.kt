@@ -182,7 +182,8 @@ internal data class CadLabState(
     val importedRawMesh: AirframeMesh3D? = null,
     val assemblyParts: List<AssemblyPart> = emptyList(),
     val selectedPartId: String? = null,
-    val assemblyAlignment: AssemblyAlignment? = null
+    val assemblyAlignment: AssemblyAlignment? = null,
+    val tailMechConfig: TailMechanismConfig = TailMechanismConfig()
 )
 
 internal data class TestedAirframeProfile(
@@ -210,7 +211,8 @@ internal data class TestedAirframeProfile(
     val canSustainLevelFlight: Boolean = true,
     val movingSurfaces: List<SimMovingSurface> = emptyList(),
     val flapAreaM2: Double = 0.0,
-    val flapClBoostMax: Double = 0.0
+    val flapClBoostMax: Double = 0.0,
+    val tailMechanismRig: SimTailMechanismRig? = null
 )
 
 internal fun recomputeTestedProfilePropulsion(
@@ -304,8 +306,12 @@ internal fun AirframeLabTab(
     val context = LocalContext.current
 
     var viewMode by remember { mutableStateOf(LabViewMode.MODEL) }
-    var rightSubTab by remember { mutableIntStateOf(0) } // 0 = CAD/Params, 1 = Stress, 2 = Aero
+    var rightSubTab by remember { mutableIntStateOf(0) } // 0 = CAD, 1 = Parts, 2 = Stress, 3 = Aero
     var showWireframe by remember { mutableStateOf(false) }
+    var showXRayShell by remember { mutableStateOf(false) }
+    var tailPitchCmd by remember { mutableFloatStateOf(0f) } // -1..+1
+    var tailRollCmd by remember { mutableFloatStateOf(0f) }  // -1..+1
+    var tailAutoSweep by remember { mutableStateOf(false) }
 
     // Orbit 3D camera
     var orbitYawDeg by remember { mutableFloatStateOf(38f) }
@@ -319,6 +325,7 @@ internal fun AirframeLabTab(
     val sideSil = cadLabState.sideSil
     val importedRawMesh = cadLabState.importedRawMesh
     val assemblyParts = cadLabState.assemblyParts
+    val tailMechCfg = cadLabState.tailMechConfig
     val selectedPartId = cadLabState.selectedPartId ?: assemblyParts.firstOrNull()?.id
     val selectedPart = assemblyParts.firstOrNull { it.id == selectedPartId }
     var isProcessingCad by remember { mutableStateOf(false) }
@@ -361,6 +368,24 @@ internal fun AirframeLabTab(
         if (viewMode != LabViewMode.AERO) return@LaunchedEffect
         while (viewMode == LabViewMode.AERO) {
             animPhase = (animPhase + 0.045f) % 1.0f
+            delay(33L)
+        }
+    }
+
+    // Live MC-01P90 Elevon Bench Sweep (alternates Pitch & Roll cycles when Auto Sweep is toggled on)
+    LaunchedEffect(tailAutoSweep, tailMechCfg.enabled) {
+        if (!tailAutoSweep || !tailMechCfg.enabled) return@LaunchedEffect
+        var t = 0f
+        while (tailAutoSweep && tailMechCfg.enabled) {
+            t += 0.055f
+            val cycle = (t % (4f * PI.toFloat()))
+            if (cycle < 2f * PI.toFloat()) {
+                tailPitchCmd = sin(cycle)
+                tailRollCmd = 0f
+            } else {
+                tailPitchCmd = 0f
+                tailRollCmd = sin(cycle)
+            }
             delay(33L)
         }
     }
@@ -433,10 +458,23 @@ internal fun AirframeLabTab(
         }
     }
 
+    val tailLeftNorm = (tailPitchCmd + tailRollCmd).coerceIn(-1f, 1f)
+    val tailRightNorm = (tailPitchCmd - tailRollCmd).coerceIn(-1f, 1f)
+    val useTailMix = tailMechCfg.enabled && (abs(tailPitchCmd) > 0.01f || abs(tailRollCmd) > 0.01f || tailAutoSweep)
+    val elevonLeftTestDeg = if (useTailMix) tailLeftNorm * tailMechCfg.maxThrowDeg else null
+    val elevonRightTestDeg = if (useTailMix) tailRightNorm * tailMechCfg.maxThrowDeg else null
+
     // Active 3D mesh + selected hinge line + flap area (supports Multi-Part Assembly, CAD Pics, or Parametric!)
-    val assemblyPreview = remember(assemblyParts, selectedPartId, testDeflectDeg, airframeSpec) {
+    val assemblyPreview = remember(assemblyParts, selectedPartId, testDeflectDeg, elevonLeftTestDeg, elevonRightTestDeg, airframeSpec) {
         if (assemblyParts.isNotEmpty()) {
-            buildAssembledPreview(assemblyParts, selectedPartId, testDeflectDeg, airframeSpec)
+            buildAssembledPreview(
+                parts = assemblyParts,
+                selectedPartId = selectedPartId,
+                testDeflectDeg = testDeflectDeg,
+                spec = airframeSpec,
+                elevonLeftDeg = elevonLeftTestDeg,
+                elevonRightDeg = elevonRightTestDeg
+            )
         } else {
             null
         }
@@ -497,6 +535,53 @@ internal fun AirframeLabTab(
             approachSpeedMs = approachConfig.approachSpeedMs,
             netStopDistM = netStopDistM.toDouble()
         )
+    }
+
+    val tailFitAnalysis = remember(tailMechCfg, airframeSpec, aeroResult.recommendedCruiseMs) {
+        computeTailFitAnalysis(tailMechCfg, airframeSpec, aeroResult.recommendedCruiseMs)
+    }
+
+    val tailMechanismFrame = remember(tailMechCfg, assemblyPreview, assemblyParts, tailLeftNorm, tailRightNorm, testDeflectDeg, tailFitAnalysis.fitsInBay) {
+        if (!tailMechCfg.enabled) {
+            null
+        } else {
+            val sledPart = assemblyParts.firstOrNull { it.name == MC01_SLED_NAME }
+            val sledPos = sledPart?.let { Vec3f(it.posXmm, it.posYmm, it.posZmm) }
+            val centerMm = assemblyPreview?.centerMm ?: Vec3f(0f, 0f, 0f)
+            val lNorm = if (useTailMix) tailLeftNorm else (testDeflectDeg / tailMechCfg.maxThrowDeg.coerceAtLeast(5f)).coerceIn(-1f, 1f)
+            val rNorm = if (useTailMix) tailRightNorm else (testDeflectDeg / tailMechCfg.maxThrowDeg.coerceAtLeast(5f)).coerceIn(-1f, 1f)
+            buildTailMechanismFrame(
+                cfg = tailMechCfg,
+                centerOffsetMm = centerMm,
+                leftCmdNorm = lNorm,
+                rightCmdNorm = rNorm,
+                fitsInBay = tailFitAnalysis.fitsInBay,
+                sledOverridePosMm = sledPos
+            )
+        }
+    }
+
+    fun applyTailMechanismConfig(nextCfg: TailMechanismConfig) {
+        if (nextCfg.enabled) {
+            val (updatedParts, sledId) = installOrUpdateMc01P90Kit(assemblyParts, nextCfg)
+            val keepSel = selectedPartId?.takeIf { id -> updatedParts.any { it.id == id } } ?: sledId
+            onCadLabStateChange(
+                cadLabState.copy(
+                    assemblyParts = updatedParts,
+                    selectedPartId = keepSel,
+                    tailMechConfig = nextCfg
+                )
+            )
+        } else {
+            val cleaned = removeMc01P90Kit(assemblyParts)
+            onCadLabStateChange(
+                cadLabState.copy(
+                    assemblyParts = cleaned,
+                    selectedPartId = cleaned.firstOrNull()?.id,
+                    tailMechConfig = nextCfg
+                )
+            )
+        }
     }
 
     // Document pickers for Top CAD Pic, Side CAD Pic, and 3D .STL/.OBJ
@@ -673,7 +758,9 @@ internal fun AirframeLabTab(
                         orbitYawDeg = orbitYawDeg,
                         orbitPitchDeg = orbitPitchDeg,
                         zoomScale = zoomScale,
-                        selectedHingeM = assemblyPreview?.selectedHingeM
+                        selectedHingeM = assemblyPreview?.selectedHingeM,
+                        showXRayShell = showXRayShell,
+                        tailMechFrame = tailMechanismFrame
                     )
                 }
 
@@ -705,6 +792,12 @@ internal fun AirframeLabTab(
                             selected = showWireframe,
                             onClick = { showWireframe = !showWireframe },
                             label = { Text("Wire", fontSize = 10.sp) },
+                            modifier = Modifier.height(26.dp)
+                        )
+                        FilterChip(
+                            selected = showXRayShell,
+                            onClick = { showXRayShell = !showXRayShell },
+                            label = { Text("X-Ray", fontSize = 10.sp) },
                             modifier = Modifier.height(26.dp)
                         )
                     }
@@ -1214,6 +1307,227 @@ internal fun AirframeLabTab(
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                 ) {
                                     Text("Sync Size", fontSize = 10.sp)
+                                }
+                            }
+
+                            // ===== MC-01P90 DUAL-SERVO ELEVON RETROFIT (LIVE FITTING VIEWER) =====
+                            Surface(
+                                color = if (tailMechCfg.enabled) Color(0x660B2F3A) else Color(0x44122942),
+                                shape = RoundedCornerShape(9.dp),
+                                border = GlassCardBorder,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "MC-01P90 Dual-Servo Taileron",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = Color(0xFFFFD54F)
+                                            )
+                                            Text(
+                                                "2× SDS2101 • ${tailMechCfg.bayDiameterMm.roundToInt()}mm Bay • Live Fitting Viewer",
+                                                fontSize = 9.sp,
+                                                color = Color(0xFFB0BEC5)
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                if (!tailMechCfg.enabled) {
+                                                    val autoZ = -(airframeSpec.lengthMm * 0.31f).coerceIn(90f, 900f)
+                                                    val autoSpan = (airframeSpec.wingspanMm * 0.19f).coerceIn(55f, 240f)
+                                                    val autoChord = (airframeSpec.meanChordMm * 0.55f).coerceIn(32f, 110f)
+                                                    val newCfg = tailMechCfg.copy(
+                                                        enabled = true,
+                                                        tailPosZmm = autoZ,
+                                                        elevonSpanMm = autoSpan.roundToInt().toFloat(),
+                                                        elevonChordMm = autoChord.roundToInt().toFloat()
+                                                    )
+                                                    applyTailMechanismConfig(newCfg)
+                                                    showXRayShell = true
+                                                    onStatus("Installed MC-01P90 Dual-Servo Taileron Kit (X-Ray ON for live bay fitting)")
+                                                } else {
+                                                    tailAutoSweep = false
+                                                    tailPitchCmd = 0f
+                                                    tailRollCmd = 0f
+                                                    applyTailMechanismConfig(tailMechCfg.copy(enabled = false))
+                                                    onStatus("Removed MC-01P90 Taileron Kit")
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = if (tailMechCfg.enabled) Color(0xFFC62828) else Color(0xFF00838F),
+                                                contentColor = Color.White
+                                            ),
+                                            modifier = Modifier.height(28.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(if (tailMechCfg.enabled) "Remove" else "+ Install Kit", fontSize = 10.sp)
+                                        }
+                                    }
+
+                                    if (tailMechCfg.enabled) {
+                                        // Live Bay Clearance, SDS2101 Torque & CG Shift Verdict
+                                        val fitCol = if (tailFitAnalysis.fitsInBay) Color(0xFF69F0AE) else Color(0xFFFF5252)
+                                        val trqCol = if (tailFitAnalysis.torqueOk) Color(0xFF69F0AE) else Color(0xFFFFAB40)
+                                        Surface(
+                                            color = Color(0x77071522),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = if (tailFitAnalysis.fitsInBay) {
+                                                            "BAY FIT: OK (+${fmt(tailFitAnalysis.bayClearanceMm, 1)}mm)"
+                                                        } else {
+                                                            "BAY CLASH (${fmt(tailFitAnalysis.bayClearanceMm, 1)}mm) — Use Staggered!"
+                                                        },
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = fitCol,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        text = "SDS2101: ${fmt(tailFitAnalysis.requiredTorqueKgCm, 2)}/${fmt(tailFitAnalysis.ratedTorqueKgCm, 1)} kg·cm",
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = trqCol
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "Ratio ${fmt(tailFitAnalysis.mechRatio, 2)} (Throw ±${fmt(tailFitAnalysis.maxSurfaceThrowDeg, 0)}°) • Kit ${tailFitAnalysis.kitWeightGrams}g → CG +${fmt(tailFitAnalysis.cgShiftAftMm, 1)}mm aft (slide 300g batt +${fmt(tailFitAnalysis.batteryMoveFwdMm, 0)}mm fwd)",
+                                                    fontSize = 9.sp,
+                                                    color = Color(0xFFE0F2F1)
+                                                )
+                                            }
+                                        }
+
+                                        // Layout (Staggered vs Parallel) & BEC Rail Voltage (5V / 6V / 7.2V)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth()) {
+                                            ServoBayLayout.entries.forEach { lay ->
+                                                FilterChip(
+                                                    selected = tailMechCfg.layout == lay,
+                                                    onClick = { applyTailMechanismConfig(tailMechCfg.copy(layout = lay)) },
+                                                    label = { Text(lay.shortLabel, fontSize = 9.sp, maxLines = 1) },
+                                                    modifier = Modifier.weight(1f).height(24.dp)
+                                                )
+                                            }
+                                            listOf(6.0f to "6V BEC", 7.2f to "7.2V").forEach { (v, lbl) ->
+                                                FilterChip(
+                                                    selected = abs(tailMechCfg.becVoltage - v) < 0.2f,
+                                                    onClick = { applyTailMechanismConfig(tailMechCfg.copy(becVoltage = v)) },
+                                                    label = { Text(lbl, fontSize = 9.sp, maxLines = 1) },
+                                                    modifier = Modifier.weight(0.75f).height(24.dp)
+                                                )
+                                            }
+                                        }
+
+                                        // Live Elevon Mixer Bench Test (Pitch + Roll + Auto Sweep)
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                "Live Elevon Mix: P ${(tailPitchCmd * 100f).roundToInt()}% • R ${(tailRollCmd * 100f).roundToInt()}%",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFFFF80AB),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            FilterChip(
+                                                selected = tailAutoSweep,
+                                                onClick = { tailAutoSweep = !tailAutoSweep },
+                                                label = { Text("Sweep", fontSize = 9.sp) },
+                                                modifier = Modifier.height(22.dp)
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    tailAutoSweep = false
+                                                    tailPitchCmd = 0f
+                                                    tailRollCmd = 0f
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(22.dp)
+                                            ) { Text("Center", fontSize = 9.sp) }
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Pitch (Both)", fontSize = 8.sp, color = Color(0xFFB0BEC5))
+                                                Slider(
+                                                    value = tailPitchCmd,
+                                                    onValueChange = { tailAutoSweep = false; tailPitchCmd = it },
+                                                    valueRange = -1f..1f,
+                                                    modifier = Modifier.height(22.dp)
+                                                )
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Roll (Diff)", fontSize = 8.sp, color = Color(0xFFB0BEC5))
+                                                Slider(
+                                                    value = tailRollCmd,
+                                                    onValueChange = { tailAutoSweep = false; tailRollCmd = it },
+                                                    valueRange = -1f..1f,
+                                                    modifier = Modifier.height(22.dp)
+                                                )
+                                            }
+                                        }
+
+                                        // Bay Fitting Sliders: Bay Dia (mm) & Fore-Aft Z Position (mm)
+                                        val maxTailZ = max(320f, airframeSpec.lengthMm * 0.65f)
+                                        Text(
+                                            "Bay Dia: ${tailMechCfg.bayDiameterMm.roundToInt()}mm • Tail Z: ${tailMechCfg.tailPosZmm.roundToInt()}mm • Y: ${tailMechCfg.tailPosYmm.roundToInt()}mm",
+                                            fontSize = 9.sp
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Slider(
+                                                value = tailMechCfg.bayDiameterMm.coerceIn(24f, 60f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(bayDiameterMm = v.roundToInt().toFloat())) },
+                                                valueRange = 24f..60f,
+                                                modifier = Modifier.weight(1f).height(22.dp)
+                                            )
+                                            Slider(
+                                                value = tailMechCfg.tailPosZmm.coerceIn(-maxTailZ, 40f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(tailPosZmm = v.roundToInt().toFloat())) },
+                                                valueRange = -maxTailZ..40f,
+                                                modifier = Modifier.weight(1f).height(22.dp)
+                                            )
+                                            Slider(
+                                                value = tailMechCfg.tailPosYmm.coerceIn(-40f, 40f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(tailPosYmm = v.roundToInt().toFloat())) },
+                                                valueRange = -40f..40f,
+                                                modifier = Modifier.weight(0.75f).height(22.dp)
+                                            )
+                                        }
+
+                                        // Elevon Sizing & Linkage Arm Sliders
+                                        Text(
+                                            "Elevon: ${tailMechCfg.elevonSpanMm.roundToInt()}×${tailMechCfg.elevonChordMm.roundToInt()}mm • Arm ${tailMechCfg.servoArmMm.roundToInt()}mm / Horn ${tailMechCfg.controlHornMm.roundToInt()}mm",
+                                            fontSize = 9.sp
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Slider(
+                                                value = tailMechCfg.elevonSpanMm.coerceIn(40f, 280f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(elevonSpanMm = v.roundToInt().toFloat())) },
+                                                valueRange = 40f..280f,
+                                                modifier = Modifier.weight(1f).height(22.dp)
+                                            )
+                                            Slider(
+                                                value = tailMechCfg.elevonChordMm.coerceIn(24f, 130f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(elevonChordMm = v.roundToInt().toFloat())) },
+                                                valueRange = 24f..130f,
+                                                modifier = Modifier.weight(1f).height(22.dp)
+                                            )
+                                            Slider(
+                                                value = tailMechCfg.servoArmMm.coerceIn(6f, 18f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(servoArmMm = v.roundToInt().toFloat())) },
+                                                valueRange = 6f..18f,
+                                                modifier = Modifier.weight(0.75f).height(22.dp)
+                                            )
+                                            Slider(
+                                                value = tailMechCfg.controlHornMm.coerceIn(6f, 24f),
+                                                onValueChange = { v -> applyTailMechanismConfig(tailMechCfg.copy(controlHornMm = v.roundToInt().toFloat())) },
+                                                valueRange = 6f..24f,
+                                                modifier = Modifier.weight(0.75f).height(22.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -1991,7 +2305,22 @@ internal fun AirframeLabTab(
                             canSustainLevelFlight = aeroResult.canSustainLevelFlight,
                             movingSurfaces = simMoving,
                             flapAreaM2 = activeFlapAreaM2,
-                            flapClBoostMax = activeFlapClBoostMax
+                            flapClBoostMax = activeFlapClBoostMax,
+                            tailMechanismRig = if (tailMechCfg.enabled) {
+                                val sledPart = assemblyParts.firstOrNull { it.name == MC01_SLED_NAME }
+                                val deployedCfg = if (sledPart != null) {
+                                    tailMechCfg.copy(tailPosYmm = sledPart.posYmm, tailPosZmm = sledPart.posZmm)
+                                } else {
+                                    tailMechCfg
+                                }
+                                SimTailMechanismRig(
+                                    config = deployedCfg,
+                                    centerOffsetMm = assemblyPreview?.centerMm ?: Vec3f(0f, 0f, 0f),
+                                    sledId = sledPart?.id
+                                )
+                            } else {
+                                null
+                            }
                         )
                         onDeployToSim3D(profile)
                     },
@@ -3247,7 +3576,9 @@ private fun DrawScope.drawAirframeLab3D(
     orbitYawDeg: Float,
     orbitPitchDeg: Float,
     zoomScale: Float,
-    selectedHingeM: Pair<Vec3f, Vec3f>? = null
+    selectedHingeM: Pair<Vec3f, Vec3f>? = null,
+    showXRayShell: Boolean = false,
+    tailMechFrame: TailMechanismFrame? = null
 ) {
     val refScale = max(mesh.halfSpanM, mesh.halfLenM).coerceAtLeast(0.12f)
     val camDist = (refScale * 3.1f) / zoomScale.coerceIn(0.4f, 3.0f)
@@ -3370,15 +3701,40 @@ private fun DrawScope.drawAirframeLab3D(
             }
         }
 
+        val isShellPart = t.partTag == 0 || t.partTag == 1
+        val triAlpha = if (showXRayShell && viewMode == LabViewMode.MODEL && isShellPart) 0.22f else 0.98f
         val shaded = Color(
             red = (baseColor.red * shade).coerceIn(0f, 1f),
             green = (baseColor.green * shade).coerceIn(0f, 1f),
             blue = (baseColor.blue * shade).coerceIn(0f, 1f),
-            alpha = 0.98f
+            alpha = triAlpha
         )
-        val wireCol = if (showWireframe) Color(0x99FFFFFF) else shaded
+        val wireCol = when {
+            showWireframe -> Color(0x99FFFFFF)
+            showXRayShell && viewMode == LabViewMode.MODEL && isShellPart -> Color(0x4480DEEA)
+            else -> shaded
+        }
         val depth = (pa.second + pb.second + pc.second) / 3f
         projectedTris.add(ProjectedTri(pa.first, pb.first, pc.first, depth, shaded, wireCol))
+    }
+
+    // Add internal twin SDS2101 servo body meshes (always crisp & opaque even in X-Ray mode!)
+    if (tailMechFrame != null) {
+        for (st in tailMechFrame.servoBodyTris) {
+            val pa = project(st.a) ?: continue
+            val pb = project(st.b) ?: continue
+            val pc = project(st.c) ?: continue
+            val n = (st.b - st.a).cross(st.c - st.a).normalized()
+            val shade = (0.38f + 0.62f * abs(n.dot(lightDir))).coerceIn(0.32f, 1.0f)
+            val sCol = Color(
+                red = (0.16f * shade).coerceIn(0f, 1f),
+                green = (0.24f * shade).coerceIn(0f, 1f),
+                blue = (0.34f * shade).coerceIn(0f, 1f),
+                alpha = 0.98f
+            )
+            val depth = (pa.second + pb.second + pc.second) / 3f
+            projectedTris.add(ProjectedTri(pa.first, pb.first, pc.first, depth, sCol, Color(0xAA80DEEA)))
+        }
     }
 
     projectedTris.sortByDescending { it.depth }
@@ -3391,6 +3747,27 @@ private fun DrawScope.drawAirframeLab3D(
         }
         drawPath(path, color = pt.fill)
         drawPath(path, color = pt.stroke, style = Stroke(width = if (showWireframe) 1.0f else 0.7f))
+    }
+
+    // 1a. Draw Live MC-01P90 Dual-Servo Fitting Rings, Rotating Horns, Articulated Pushrods & Carbon Torque Shafts!
+    if (tailMechFrame != null) {
+        for (ln in tailMechFrame.lines) {
+            val pa = project(ln.a) ?: continue
+            val pb = project(ln.b) ?: continue
+            val (col, strokeW) = when (ln.kind) {
+                0 -> Color(0xBB69F0AE) to 1.6f  // 35mm bay ring (fits cleanly)
+                1 -> Color(0xEEFF5252) to 2.2f  // 35mm bay ring (CLASH!)
+                2 -> Color(0xFFFF7043) to 3.4f  // L-SDS2101 rotating servo horn
+                3 -> Color(0xFF69F0AE) to 3.4f  // R-SDS2101 rotating servo horn
+                4 -> Color(0xFFFFEA00) to 2.6f  // Articulated pushrod linkage
+                5 -> Color(0xFF00E5FF) to 3.0f  // Elevon control horn
+                else -> Color(0xFFE0E0E0) to 3.2f // Carbon torque shaft
+            }
+            drawLine(col, pa.first, pb.first, strokeWidth = strokeW, cap = StrokeCap.Round)
+            if (ln.kind == 2 || ln.kind == 3 || ln.kind == 5) {
+                drawCircle(Color.White, radius = 3.0f, center = pb.first)
+            }
+        }
     }
 
     // 1b. Draw 3D Hinge Axis Line for selected moving control surface!

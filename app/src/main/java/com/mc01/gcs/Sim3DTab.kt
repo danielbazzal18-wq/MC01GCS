@@ -247,6 +247,7 @@ internal fun Sim3DTab(
         )
     }
     var useTestedCadModel by remember(testedAirframe != null) { mutableStateOf(testedAirframe != null) }
+    var showTailXRay by remember(testedAirframe?.tailMechanismRig != null) { mutableStateOf(testedAirframe?.tailMechanismRig != null) }
     var simSpeed by remember { mutableFloatStateOf(1f) }
     var invertPitch by remember { mutableStateOf(false) }
     var invertRoll by remember { mutableStateOf(false) }
@@ -1552,6 +1553,7 @@ internal fun Sim3DTab(
                             flight = flight,
                             showWingFlaps = wingFlapsEnabled,
                             flapDeployPct = flapDeployPct,
+                            showTailXRay = showTailXRay,
                             camMode = camMode,
                             orbitYawDeg = orbitYawDeg,
                             orbitPitchDeg = orbitPitchDeg,
@@ -1619,6 +1621,14 @@ internal fun Sim3DTab(
                                         label = { Text("CAD", fontSize = 10.sp) },
                                         modifier = Modifier.height(24.dp)
                                     )
+                                    if (testedAirframe.tailMechanismRig != null) {
+                                        FilterChip(
+                                            selected = showTailXRay,
+                                            onClick = { showTailXRay = !showTailXRay },
+                                            label = { Text("Tail", fontSize = 10.sp) },
+                                            modifier = Modifier.height(24.dp)
+                                        )
+                                    }
                                 }
                                 FilterChip(
                                     selected = showCameraFov,
@@ -2358,6 +2368,14 @@ internal fun Sim3DTab(
                                                 maxLines = 1
                                             )
                                         }
+                                        testedAirframe.tailMechanismRig?.let { rig ->
+                                            Text(
+                                                text = "MC-01P90 Tail Rig: 2×SDS2101 (${rig.config.layout.shortLabel}) • ${rig.config.bayDiameterMm.roundToInt()}mm Bay",
+                                                fontSize = 9.sp,
+                                                color = Color(0xFF69F0AE),
+                                                maxLines = 1
+                                            )
+                                        }
                                         Text(
                                             text = "Vstall ${fmt(testedAirframe.stallSpeedMs, 1)} • Vmax ${fmt(if (testedAirframe.canSustainLevelFlight) testedAirframe.maxLevelSpeedMs else testedAirframe.topThrustLimitedSpeedMs, 1)} m/s • Peak ${fmt(flight.peakLoadG.toDouble(), 1)}G / ${fmt(testedAirframe.maxSafeG, 1)}G",
                                             fontSize = 10.sp,
@@ -2783,6 +2801,7 @@ private fun DrawScope.drawSim3DScene(
     flight: SimFlightState,
     showWingFlaps: Boolean,
     flapDeployPct: Float = 0f,
+    showTailXRay: Boolean = false,
     camMode: SimCamMode,
     orbitYawDeg: Float,
     orbitPitchDeg: Float,
@@ -3409,7 +3428,7 @@ private fun DrawScope.drawSim3DScene(
             return localToWorld(v.x * meshWorldScale, v.y * meshWorldScale + flexY, v.z * meshWorldScale)
         }
 
-        fun pushProjectedTri(wa: Vec3, wb: Vec3, wc: Vec3, baseCol: Color) {
+        fun pushProjectedTri(wa: Vec3, wb: Vec3, wc: Vec3, baseCol: Color, triAlpha: Float = 0.97f) {
             val pa = project(wa) ?: return
             val pb = project(wb) ?: return
             val pc = project(wc) ?: return
@@ -3419,13 +3438,15 @@ private fun DrawScope.drawSim3DScene(
                 red = (baseCol.red * shade).coerceIn(0f, 1f),
                 green = (baseCol.green * shade).coerceIn(0f, 1f),
                 blue = (baseCol.blue * shade).coerceIn(0f, 1f),
-                alpha = 0.97f
+                alpha = triAlpha
             )
             val depth = (pa.depth + pb.depth + pc.depth) / 3f
             simTris.add(SimCadTri(Offset(pa.x, pa.y), Offset(pb.x, pb.y), Offset(pc.x, pc.y), depth, shaded))
         }
 
-        // 1. Rigid body triangles
+        val hasTailRig = testedAirframe.tailMechanismRig != null && showTailXRay
+
+        // 1. Rigid body triangles (fuselage shell goes translucent when Tail X-Ray is enabled!)
         for (tri in testedAirframe.simTris) {
             val baseCol = when {
                 flight.detectStage == SimDetectStage.STALL_CRASH || flight.stallActive || flight.isOverGWarning -> Color(0xFFEF5350)
@@ -3435,7 +3456,8 @@ private fun DrawScope.drawSim3DScene(
                 tri.partTag == 2 -> Color(0xFFFFB74D)
                 else -> Color(0xFF42A5F5)
             }
-            pushProjectedTri(xformRigid(tri.a), xformRigid(tri.b), xformRigid(tri.c), baseCol)
+            val aVal = if (hasTailRig && tri.partTag == 1) 0.28f else 0.97f
+            pushProjectedTri(xformRigid(tri.a), xformRigid(tri.b), xformRigid(tri.c), baseCol, triAlpha = aVal)
         }
 
         // 2. Live Hinged Moving Surfaces (rotated in real-time from CH2/CH3/CH4/CH5/Flaps/Throttle!)
@@ -3474,6 +3496,22 @@ private fun DrawScope.drawSim3DScene(
             }
         }
 
+        // 3. Live MC-01P90 Dual-Servo Taileron Rig (SDS2101 servos, rotating horns, articulated pushrods & torque shafts!)
+        val tailRigFrame = testedAirframe.tailMechanismRig?.let { rig ->
+            buildTailMechanismFrame(
+                cfg = rig.config,
+                centerOffsetMm = rig.centerOffsetMm,
+                leftCmdNorm = ch2Norm,
+                rightCmdNorm = ch3Norm,
+                fitsInBay = true
+            )
+        }
+        if (tailRigFrame != null && showTailXRay) {
+            for (sTri in tailRigFrame.servoBodyTris) {
+                pushProjectedTri(xformRigid(sTri.a), xformRigid(sTri.b), xformRigid(sTri.c), Color(0xFF263238), triAlpha = 0.98f)
+            }
+        }
+
         simTris.sortByDescending { it.depth }
         for (st in simTris) {
             val path = Path().apply {
@@ -3484,6 +3522,23 @@ private fun DrawScope.drawSim3DScene(
             }
             drawPath(path, color = st.fill)
             drawPath(path, color = st.fill, style = Stroke(width = 0.65f))
+        }
+
+        if (tailRigFrame != null && showTailXRay) {
+            for (ln in tailRigFrame.lines) {
+                val pA = project(xformRigid(ln.a)) ?: continue
+                val pB = project(xformRigid(ln.b)) ?: continue
+                val (col, w) = when (ln.kind) {
+                    0 -> Color(0x8869F0AE) to 1.3f
+                    1 -> Color(0xCCFF5252) to 1.8f
+                    2 -> Color(0xFFFF7043) to 2.8f
+                    3 -> Color(0xFF69F0AE) to 2.8f
+                    4 -> Color(0xFFFFEA00) to 2.2f
+                    5 -> Color(0xFF00E5FF) to 2.4f
+                    else -> Color(0xFFE0E0E0) to 2.6f
+                }
+                drawLine(col, Offset(pA.x, pA.y), Offset(pB.x, pB.y), strokeWidth = w, cap = StrokeCap.Round)
+            }
         }
         return
     }

@@ -641,7 +641,9 @@ internal fun buildAssembledPreview(
     parts: List<AssemblyPart>,
     selectedPartId: String?,
     testDeflectDeg: Float,
-    spec: AirframeSpec
+    spec: AirframeSpec,
+    elevonLeftDeg: Float? = null,
+    elevonRightDeg: Float? = null
 ): AssembledPreviewResult {
     val visibleParts = parts.filter { it.visible }
     if (visibleParts.isEmpty()) {
@@ -665,9 +667,14 @@ internal fun buildAssembledPreview(
             selectedHingeMm = hinge
         }
 
-        val deflectAngleRad = if (part.role.isMoving && abs(testDeflectDeg) > 0.2f) {
+        val effectiveDeg = when {
+            part.role == ControlSurfaceRole.LEFT_ELEVON && elevonLeftDeg != null -> elevonLeftDeg
+            part.role == ControlSurfaceRole.RIGHT_ELEVON && elevonRightDeg != null -> elevonRightDeg
+            else -> testDeflectDeg
+        }
+        val deflectAngleRad = if (part.role.isMoving && abs(effectiveDeg) > 0.2f) {
             val sign = if (part.invertDeflect) -1f else 1f
-            val clampedDeg = testDeflectDeg.coerceIn(-part.maxDeflectDeg, part.maxDeflectDeg)
+            val clampedDeg = effectiveDeg.coerceIn(-part.maxDeflectDeg, part.maxDeflectDeg)
             Math.toRadians((clampedDeg * sign).toDouble()).toFloat()
         } else {
             0f
