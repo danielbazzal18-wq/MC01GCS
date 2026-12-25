@@ -834,6 +834,13 @@ internal fun AirframeLabTab(
                             ) {
                                 Text("180°", fontSize = 10.sp, color = Color(0xFF81D4FA))
                             }
+                            TextButton(
+                                onClick = { transformImportedMesh("Flipped Upright") { v -> Vec3f(-v.x, -v.y, v.z) } },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text("Flip", fontSize = 10.sp, color = Color(0xFFFFD54F))
+                            }
                         }
                         IconButton(
                             onClick = { zoomScale = (zoomScale * 1.18f).coerceIn(0.45f, 2.8f) },
@@ -3139,6 +3146,20 @@ internal fun finalizeAlignedMeshFromMillimeterTris(
         }
     }
 
+    // 1-pass morphological bridge fill: close tiny 1-cell seams between decimated triangles before measuring wing area!
+    val filled = grid.copyOf()
+    for (gz in 1 until gH - 1) {
+        for (gx in 1 until gW - 1) {
+            val idxCell = gz * gW + gx
+            if (!grid[idxCell]) {
+                val hBridge = grid[idxCell - 1] && grid[idxCell + 1]
+                val vBridge = grid[idxCell - gW] && grid[idxCell + gW]
+                if (hBridge || vBridge) filled[idxCell] = true
+            }
+        }
+    }
+    System.arraycopy(filled, 0, grid, 0, grid.size)
+
     var occupiedTotal = 0
     var wingChordSum = 0.0
     var wingColCount = 0
@@ -3270,7 +3291,7 @@ internal fun decimateWatertightVertexCluster(
     if (rawTriCount <= targetMaxTris) {
         val out = ArrayList<MeshTri>(rawTriCount)
         var i = 0
-        while (i < rawFloats.size) {
+        while (i + 8 < rawFloats.size) {
             out.add(
                 MeshTri(
                     Vec3f(rawFloats[i], rawFloats[i + 1], rawFloats[i + 2]),
@@ -3283,25 +3304,49 @@ internal fun decimateWatertightVertexCluster(
         return out
     }
 
-    // Try progressively coarser voxel grids until clustered solid mesh fits comfortably under targetMaxTris!
-    val gridLevels = intArrayOf(76, 58, 44, 34, 26, 20)
+    // Measure exact per-axis bounds so thin wings, flat tail fins & slender fuselages NEVER collapse across their thin axis!
+    var bMinX = Float.MAX_VALUE; var bMaxX = -Float.MAX_VALUE
+    var bMinY = Float.MAX_VALUE; var bMaxY = -Float.MAX_VALUE
+    var bMinZ = Float.MAX_VALUE; var bMaxZ = -Float.MAX_VALUE
+    var bi = 0
+    while (bi + 2 < rawFloats.size) {
+        val x = rawFloats[bi]; val y = rawFloats[bi + 1]; val z = rawFloats[bi + 2]
+        if (x < bMinX) bMinX = x; if (x > bMaxX) bMaxX = x
+        if (y < bMinY) bMinY = y; if (y > bMaxY) bMaxY = y
+        if (z < bMinZ) bMinZ = z; if (z > bMaxZ) bMaxZ = z
+        bi += 3
+    }
+    val extX = (bMaxX - bMinX).coerceAtLeast(1e-4f)
+    val extY = (bMaxY - bMinY).coerceAtLeast(1e-4f)
+    val extZ = (bMaxZ - bMinZ).coerceAtLeast(1e-4f)
+    val trueMaxExt = max(extX, max(extY, extZ)).coerceAtLeast(maxExt.coerceAtLeast(1e-4f))
+
+    // Anisotropic grid levels: give thin axes at least 42% of primary grid resolution so airfoil skins stay 100% solid!
+    val gridLevels = intArrayOf(68, 52, 40, 30, 22, 16, 12)
     var bestResult: List<MeshTri> = emptyList()
 
     for (gridN in gridLevels) {
-        val inv = gridN.toFloat() / maxExt.coerceAtLeast(1e-5f)
+        val gxN = max((gridN * 0.42f).roundToInt().coerceAtLeast(6), (gridN * sqrt((extX / trueMaxExt).toDouble())).roundToInt()).coerceAtMost(gridN)
+        val gyN = max((gridN * 0.42f).roundToInt().coerceAtLeast(6), (gridN * sqrt((extY / trueMaxExt).toDouble())).roundToInt()).coerceAtMost(gridN)
+        val gzN = max((gridN * 0.42f).roundToInt().coerceAtLeast(6), (gridN * sqrt((extZ / trueMaxExt).toDouble())).roundToInt()).coerceAtMost(gridN)
+
+        val invX = gxN.toFloat() / extX
+        val invY = gyN.toFloat() / extY
+        val invZ = gzN.toFloat() / extZ
+
         val sumX = HashMap<Long, Float>(4096)
         val sumY = HashMap<Long, Float>(4096)
         val sumZ = HashMap<Long, Float>(4096)
         val cnt = HashMap<Long, Int>(4096)
 
-        val triA = ArrayList<Long>(targetMaxTris * 2)
-        val triB = ArrayList<Long>(targetMaxTris * 2)
-        val triC = ArrayList<Long>(targetMaxTris * 2)
+        val triA = ArrayList<Long>(min(rawTriCount, targetMaxTris * 3))
+        val triB = ArrayList<Long>(min(rawTriCount, targetMaxTris * 3))
+        val triC = ArrayList<Long>(min(rawTriCount, targetMaxTris * 3))
 
         fun packCell(x: Float, y: Float, z: Float): Long {
-            val ix = ((x - minX) * inv).toInt().coerceIn(0, gridN)
-            val iy = ((y - minY) * inv).toInt().coerceIn(0, gridN)
-            val iz = ((z - minZ) * inv).toInt().coerceIn(0, gridN)
+            val ix = ((x - bMinX) * invX).toInt().coerceIn(0, gxN)
+            val iy = ((y - bMinY) * invY).toInt().coerceIn(0, gyN)
+            val iz = ((z - bMinZ) * invZ).toInt().coerceIn(0, gzN)
             return (ix.toLong() shl 24) or (iy.toLong() shl 12) or iz.toLong()
         }
 
@@ -3318,7 +3363,7 @@ internal fun decimateWatertightVertexCluster(
         }
 
         var i = 0
-        while (i < rawFloats.size) {
+        while (i + 8 < rawFloats.size) {
             val ax = rawFloats[i]; val ay = rawFloats[i + 1]; val az = rawFloats[i + 2]
             val bx = rawFloats[i + 3]; val by = rawFloats[i + 4]; val bz = rawFloats[i + 5]
             val cx = rawFloats[i + 6]; val cy = rawFloats[i + 7]; val cz = rawFloats[i + 8]
@@ -3337,10 +3382,9 @@ internal fun decimateWatertightVertexCluster(
         }
 
         val seen = HashSet<String>(triA.size)
-        val clustered = ArrayList<MeshTri>(min(triA.size, targetMaxTris + 500))
+        val clustered = ArrayList<MeshTri>(min(triA.size, targetMaxTris + 600))
         for (k in triA.indices) {
             val a = triA[k]; val b = triB[k]; val c = triC[k]
-            // Canonical unordered triplet key to eliminate duplicate co-incident clustered triangles
             var k0 = a; var k1 = b; var k2 = c
             if (k0 > k1) { val tmp = k0; k0 = k1; k1 = tmp }
             if (k1 > k2) { val tmp = k1; k1 = k2; k2 = tmp }
@@ -3357,7 +3401,7 @@ internal fun decimateWatertightVertexCluster(
                 )
             )
         }
-        bestResult = clustered
+        if (clustered.isNotEmpty()) bestResult = clustered
         if (clustered.size <= targetMaxTris) break
     }
     return bestResult

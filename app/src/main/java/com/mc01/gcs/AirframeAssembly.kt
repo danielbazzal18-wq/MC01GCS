@@ -595,20 +595,20 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
             val ax = vx.data[i0]; val ay = vy.data[i0]; val az = vz.data[i0]
             var gCursor = groupTriCursor[key] ?: 0
 
-            for (k in 2 until tokens.size) {
-                val curIdx = parseObjVertexIndex(tokens[k], vertsSeenSoFar, totalVerts)
-                if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
-                    val keep = (triStride == 1) || (gCursor % triStride == 0)
-                    gCursor++
-                    if (keep) {
+            val keepFace = (triStride == 1) || (gCursor % triStride == 0)
+            gCursor++
+            if (keepFace) {
+                for (k in 2 until tokens.size) {
+                    val curIdx = parseObjVertexIndex(tokens[k], vertsSeenSoFar, totalVerts)
+                    if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
                         buf.addTri(
                             ax, ay, az,
                             vx.data[prevIdx], vy.data[prevIdx], vz.data[prevIdx],
                             vx.data[curIdx], vy.data[curIdx], vz.data[curIdx]
                         )
                         totalTrisKept++
+                        prevIdx = curIdx
                     }
-                    prevIdx = curIdx
                 }
             }
             groupTriCursor[key] = gCursor
@@ -868,7 +868,8 @@ internal fun importAssemblyPartsFromUris(
     }
 
     // 3. Transform each part into aligned assembly mm, then center each part around its own local origin!
-    val perPartBudget = (3400 / rawParts.size.coerceIn(1, 18)).coerceIn(160, 1400)
+    val totalDisplayBudget = 4800
+    val totalRawTrisAll = rawParts.sumOf { (it.second.size / 9).coerceAtLeast(1) }.coerceAtLeast(1)
     val builtParts = ArrayList<AssemblyPart>(rawParts.size)
     var totalLenEst = 500f
 
@@ -914,7 +915,10 @@ internal fun importAssemblyPartsFromUris(
         }
         val lxMin = bnd[0] - pcx; val lyMin = bnd[2] - pcy; val lzMin = bnd[4] - pcz
         val pMaxExt = max(bnd[1] - bnd[0], max(bnd[3] - bnd[2], bnd[5] - bnd[4])).coerceAtLeast(1f)
-        val dispTris = decimateWatertightVertexCluster(localArr, lxMin, lyMin, lzMin, pMaxExt, targetMaxTris = perPartBudget)
+        val partTrisCount = (localArr.size / 9).coerceAtLeast(1)
+        val partShare = ((partTrisCount.toDouble() / totalRawTrisAll.toDouble()) * totalDisplayBudget).roundToInt()
+        val partBudget = partShare.coerceIn(220, 1450)
+        val dispTris = decimateWatertightVertexCluster(localArr, lxMin, lyMin, lzMin, pMaxExt, targetMaxTris = partBudget)
         val cleanName = name.substringBeforeLast(".")
         val role = guessPartRole(cleanName, pcx)
         val tag = guessPartTag(cleanName, role, pcx, pcz, totalLenEst)
@@ -1438,7 +1442,7 @@ internal fun splitPartByConnectedIslands(part: AssemblyPart, maxParts: Int = 20)
         )
     }
 
-    val perPartBudget = (3200 / numBuckets.coerceIn(1, 16)).coerceIn(180, 1200)
+    val perPartBudget = (4400 / numBuckets.coerceIn(1, 18)).coerceIn(220, 1400)
     val result = ArrayList<AssemblyPart>(numBuckets)
     for (bIdx in 0 until numBuckets) {
         val wArr = bucketBuffers[bIdx].toTrimmedArray()

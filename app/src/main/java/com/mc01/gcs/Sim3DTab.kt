@@ -69,6 +69,7 @@ private enum class SimS2CamMode(val label: String) {
 
 private enum class SimDetectStage(val label: String) {
     STAGE1_NAV("STAGE1_NAV"),
+    S2_INBOUND_SCAN("S2_INBOUND_SCAN"),
     DUAL_SCAN("DUAL_SCAN"),
     DOWN_REAPPROACH("DOWN_REAPPROACH"),
     STAGE2_FRONT("STAGE2_FRONT"),
@@ -152,6 +153,9 @@ private data class SimFlightState(
     val s2LoiterCenter: Vec3? = null,
     val s2LoiterActive: Boolean = false,
     val s2LoiterElapsedSec: Float = 0f,
+    val s2SnakeWaypoints: List<Vec3> = emptyList(),
+    val s2SnakeWpIdx: Int = 0,
+    val s2ApproachHdgRad: Float = 0f,
     val detectStage: SimDetectStage = SimDetectStage.STAGE1_NAV,
     val downS2Paused: Boolean = true,
     val frontSeesTarget: Boolean = false,
@@ -188,6 +192,86 @@ private data class SimFlightState(
     val ch5Pwm: Int = 1500,
     val trail: List<Vec3> = emptyList()
 )
+
+private fun buildS2SnakeSearchPath(
+    center: Vec3,
+    approachHdgRad: Float,
+    handoffAltM: Float,
+    searchRadiusM: Float,
+    cruiseSpeedMs: Float,
+    isMultirotor: Boolean
+): List<Vec3> {
+    val fwdX = sin(approachHdgRad)
+    val fwdZ = cos(approachHdgRad)
+    val rightX = cos(approachHdgRad)
+    val rightZ = -sin(approachHdgRad)
+
+    // Real downward OV9281 camera swath width at handoffAltM (37.5 deg half-angle) -> 28% lane overlap!
+    val swathW = 2f * handoffAltM.coerceAtLeast(15f) * tan(Math.toRadians(37.5)).toFloat()
+    val laneSpacing = if (isMultirotor) {
+        min(swathW * 0.72f, searchRadiusM * 0.75f).coerceIn(16f, 45f)
+    } else {
+        min(swathW * 0.72f, searchRadiusM * 0.65f).coerceIn(24f, 60f)
+    }
+    val halfLen = if (isMultirotor) max(32f, searchRadiusM * 1.1f) else max(75f, searchRadiusM * 1.25f)
+    val turnRad = ((cruiseSpeedMs * cruiseSpeedMs) / (9.81f * tan(Math.toRadians(38.0)).toFloat())).coerceIn(28f, 80f)
+    val runOut = if (isMultirotor) 12f else (turnRad * 1.45f).coerceIn(45f, 115f)
+
+    fun pt(along: Float, across: Float): Vec3 = Vec3(
+        center.x + fwdX * along + rightX * across,
+        center.y,
+        center.z + fwdZ * along + rightZ * across
+    )
+
+    // Interleaved Center-Out Fixed-Wing Snake (Boustrophedon) with outside-box bow-tie turns:
+    // Continues straight past the S2 WP on Lane 0 (no snap-turn blind spot), then sweeps +1, -1, +2, -2, 0!
+    val laneOrder = listOf(
+        Pair(0f, 1),
+        Pair(1f, -1),
+        Pair(-1f, 1),
+        Pair(2f, -1),
+        Pair(-2f, 1),
+        Pair(0f, -1)
+    )
+
+    val out = ArrayList<Vec3>(20)
+    // Finish center lane straight past S2 WP
+    out.add(pt(halfLen, 0f))
+    var prevDir = 1
+    var prevAcross = 0f
+
+    for (k in 1 until laneOrder.size) {
+        val (laneIdx, direction) = laneOrder[k]
+        val across = laneIdx * laneSpacing
+        val endAlong = if (prevDir > 0) halfLen else -halfLen
+        val leadSign = if (prevDir > 0) 1f else -1f
+
+        val latDiff = abs(across - prevAcross)
+        val midAcross = (prevAcross + across) * 0.5f
+        val apexAcross = if (!isMultirotor && latDiff < turnRad * 1.6f) {
+            val kickDir = if (across >= prevAcross) 1f else -1f
+            prevAcross + kickDir * max(turnRad * 1.25f, latDiff)
+        } else {
+            midAcross
+        }
+        // 1. Outside-box turn apex so 180 deg turn completes outside the search box
+        out.add(pt(endAlong + leadSign * runOut, apexAcross))
+        // 2. Straight-in wings-level alignment gate before entering next scan lane
+        val entryAlong = if (direction < 0) halfLen else -halfLen
+        val exitAlong = if (direction < 0) -halfLen else halfLen
+        out.add(pt(entryAlong + leadSign * (runOut * 0.45f), across))
+        // 3. Full wings-level scan leg across the box
+        out.add(pt(exitAlong, across))
+
+        prevDir = direction
+        prevAcross = across
+    }
+
+    // Close snake loop cleanly back into Lane 0 forward
+    out.add(pt(-halfLen - runOut, if (isMultirotor) -laneSpacing else -turnRad * 1.25f))
+    out.add(pt(-halfLen - runOut * 0.45f, 0f))
+    return out
+}
 
 private data class ProjectedPoint(val x: Float, val y: Float, val depth: Float)
 
@@ -341,13 +425,16 @@ internal fun Sim3DTab(
             simTimeSec = 0f,
             targetWpIdx = if (wps.size > 1) 1 else 0,
             distToTargetM = dist,
-            stage2Active = false,
-            s2HandoffReached = false,
+            stage2Active = (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF"),
+            s2HandoffReached = (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF"),
             distToS2HandoffM = wps.firstOrNull { it.action == "STAGE2_HANDOFF" }?.let { s2 ->
                 hypot((s2.pos.x - start.pos.x).toDouble(), (s2.pos.z - start.pos.z).toDouble()).toFloat()
             } ?: -1f,
-            detectStage = SimDetectStage.STAGE1_NAV,
-            downS2Paused = true,
+            s2SnakeWaypoints = emptyList(),
+            s2SnakeWpIdx = 0,
+            s2ApproachHdgRad = initTrack,
+            detectStage = if (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF") SimDetectStage.S2_INBOUND_SCAN else SimDetectStage.STAGE1_NAV,
+            downS2Paused = if (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF") (simS2CamMode == SimS2CamMode.FRONT) else true,
             ch2Pwm = 1500,
             ch3Pwm = 1500,
             ch4Pwm = 1500,
@@ -406,28 +493,35 @@ internal fun Sim3DTab(
         if (wps.size < 2) return
         val s2Idx = wps.indexOfFirst { it.action == "STAGE2_HANDOFF" }.takeIf { it >= 0 } ?: (wps.lastIndex - 1).coerceAtLeast(0)
         val s2Wp = wps[s2Idx]
-        val nextIdx = if (s2Idx + 1 < wps.size) s2Idx + 1 else 0
-        val nextWp = wps[nextIdx]
-        val legTrack = atan2(nextWp.pos.x - s2Wp.pos.x, nextWp.pos.z - s2Wp.pos.z)
+        val prevIdx = if (s2Idx > 0) s2Idx - 1 else wps.lastIndex
+        val prevWp = wps[prevIdx]
+        val inTrack = atan2(s2Wp.pos.x - prevWp.pos.x, s2Wp.pos.z - prevWp.pos.z)
         val loiterAlt = approachConfig.handoffAltM.toFloat()
+        // Spawn 165m BEFORE first S2 WP on the inbound leg (just after last NAV WP) so inbound scan runs straight-in!
+        val spawnBackM = 165f
+        val spX = s2Wp.pos.x - sin(inTrack) * spawnBackM
+        val spZ = s2Wp.pos.z - cos(inTrack) * spawnBackM
+        val spGnd = terrainGrid?.let { sampleGridHeight(it, spX, spZ) } ?: s2Wp.groundY
+        val spawnPos = Vec3(spX, spGnd + loiterAlt + 8f, spZ)
         val loiterCenter = Vec3(s2Wp.pos.x, s2Wp.groundY + loiterAlt, s2Wp.pos.z)
-        val spawnPos = Vec3(s2Wp.pos.x, s2Wp.groundY + loiterAlt, s2Wp.pos.z)
-        val distNext = hypot((nextWp.pos.x - spawnPos.x).toDouble(), (nextWp.pos.z - spawnPos.z).toDouble()).toFloat()
         flight = flight.copy(
             pos = spawnPos,
-            headingRad = legTrack,
-            trackRad = legTrack,
+            headingRad = inTrack,
+            trackRad = inTrack,
             pitchRad = 0f,
             rollRad = 0f,
             targetWpIdx = s2Idx,
-            distToTargetM = distNext,
+            distToTargetM = spawnBackM,
             stage2Active = true,
             s2HandoffReached = true,
-            distToS2HandoffM = 0f,
+            distToS2HandoffM = spawnBackM,
             s2LoiterCenter = loiterCenter,
-            s2LoiterActive = true,
+            s2LoiterActive = false,
             s2LoiterElapsedSec = 0f,
-            detectStage = SimDetectStage.DUAL_SCAN,
+            s2SnakeWaypoints = emptyList(),
+            s2SnakeWpIdx = 0,
+            s2ApproachHdgRad = inTrack,
+            detectStage = SimDetectStage.S2_INBOUND_SCAN,
             downS2Paused = (simS2CamMode == SimS2CamMode.FRONT),
             frontConsecHits = 0,
             downConsecHits = 0,
@@ -445,29 +539,36 @@ internal fun Sim3DTab(
             trail = listOf(spawnPos)
         )
         if (!isPlaying) isPlaying = true
-        onStatus("Jumped past S2 Handoff (WP${s2Wp.seq} @ ${approachConfig.handoffAltM}m) — Both cameras scanning!")
+        onStatus("Jumped to post-NAV S2 Inbound leg (165m before WP${s2Wp.seq}) — Scanning straight into WP${s2Wp.seq}!")
     }
 
-    fun spawnNetPastS2Handoff() {
+    fun spawnNetAtS2Wp(lateralOffsetM: Float = 0f, alongOffsetM: Float = 0f, labelPrefix: String = "Net @ S2 WP") {
         val wps = simWaypoints
         if (wps.size < 2) return
         val s2Idx = wps.indexOfFirst { it.action == "STAGE2_HANDOFF" }.takeIf { it >= 0 } ?: (wps.lastIndex - 1).coerceAtLeast(0)
         val s2Wp = wps[s2Idx]
-        val nextIdx = if (s2Idx + 1 < wps.size) s2Idx + 1 else 0
-        val nextWp = wps[nextIdx]
-        val legHdg = atan2(nextWp.pos.x - s2Wp.pos.x, nextWp.pos.z - s2Wp.pos.z)
-        val tx = s2Wp.pos.x + sin(legHdg) * 165f
-        val tz = s2Wp.pos.z + cos(legHdg) * 165f
+        val prevIdx = if (s2Idx > 0) s2Idx - 1 else wps.lastIndex
+        val prevWp = wps[prevIdx]
+        val inHdg = atan2(s2Wp.pos.x - prevWp.pos.x, s2Wp.pos.z - prevWp.pos.z)
+        val rightX = cos(inHdg)
+        val rightZ = -sin(inHdg)
+        val tx = s2Wp.pos.x + sin(inHdg) * alongOffsetM + rightX * lateralOffsetM
+        val tz = s2Wp.pos.z + cos(inHdg) * alongOffsetM + rightZ * lateralOffsetM
         val ty = terrainGrid?.let { sampleGridHeight(it, tx, tz) } ?: s2Wp.groundY
         virtualTarget = VirtualTargetState(
             enabled = true,
             pos = Vec3(tx, ty, tz),
-            approachHeadingRad = legHdg,
-            label = "Net Past WP${s2Wp.seq}",
+            approachHeadingRad = inHdg,
+            label = "$labelPrefix${s2Wp.seq}",
             hideUntilSimTime = 0f
         )
         if (!isPlaying) isPlaying = true
-        onStatus("Net placed 165m past S2 Handoff (WP${s2Wp.seq}) — S2 scan turns ON after WP${s2Wp.seq}")
+        val msg = if (abs(lateralOffsetM) < 1f) {
+            "Net placed directly at S2 WP${s2Wp.seq} — Inbound scan arms after last NAV WP for straight-in catch!"
+        } else {
+            "Net offset ${lateralOffsetM.roundToInt()}m from S2 WP${s2Wp.seq} — Inbound pass misses & triggers Snake Search!"
+        }
+        onStatus(msg)
     }
 
     LaunchedEffect(waypoints, offlineMapFile, offlineDemFile, mapRevision) {
@@ -566,9 +667,10 @@ internal fun Sim3DTab(
                 return uFwd * sin(netTiltRad) - uUp * cos(netTiltRad)
             }
 
-            // Check if the aircraft has reached/passed a STAGE2_HANDOFF waypoint
-            val s2Wps = wps.filter { it.action == "STAGE2_HANDOFF" }
-            val distToS2Handoff = s2Wps.minOfOrNull { s2 ->
+            // Stage 2 Arming: arms IMMEDIATELY after passing the last NAV WP (when active leg targets first STAGE2_HANDOFF WP!)
+            val firstS2Idx = wps.indexOfFirst { it.action == "STAGE2_HANDOFF" }
+            val firstS2Wp = if (firstS2Idx >= 0) wps[firstS2Idx] else null
+            val distToS2Handoff = firstS2Wp?.let { s2 ->
                 hypot((s2.pos.x - cur.pos.x).toDouble(), (s2.pos.z - cur.pos.z).toDouble()).toFloat()
             } ?: -1f
             val handoffCaptureM = if (latestFrame.isMultirotor) 18f else 30f
@@ -576,22 +678,39 @@ internal fun Sim3DTab(
             var nextLoiterCenter = cur.s2LoiterCenter
             var nextLoiterActive = cur.s2LoiterActive
             var nextLoiterElapsed = cur.s2LoiterElapsedSec
+            var nextSnakeWps = cur.s2SnakeWaypoints
+            var nextSnakeIdx = cur.s2SnakeWpIdx
+            var nextApproachHdg = cur.s2ApproachHdgRad
 
-            if (!nextS2HandoffReached && s2Wps.isNotEmpty() && distToS2Handoff in 0f..handoffCaptureM) {
-                val hitWp = s2Wps.minByOrNull { s2 ->
-                    hypot((s2.pos.x - cur.pos.x).toDouble(), (s2.pos.z - cur.pos.z).toDouble())
-                }
+            // Arm S2 Inbound Scan right after last NAV waypoint (active target == first STAGE2_HANDOFF WP)
+            val onInboundLegToS2 = firstS2Wp != null && targetIdx == firstS2Idx
+            if (!nextS2HandoffReached && onInboundLegToS2) {
                 nextS2HandoffReached = true
-                if (hitWp != null) {
-                    nextLoiterCenter = Vec3(hitWp.pos.x, hitWp.groundY + handoffAltF, hitWp.pos.z)
-                }
-                nextLoiterActive = true
+                nextLoiterCenter = Vec3(firstS2Wp.pos.x, firstS2Wp.groundY + handoffAltF, firstS2Wp.pos.z)
+                nextLoiterActive = false
                 nextLoiterElapsed = 0f
-                onStatus("S2 Handoff reached (WP${hitWp?.seq ?: 0}) — Loitering & scanning on both cameras!")
+                nextApproachHdg = atan2(firstS2Wp.pos.x - cur.pos.x, firstS2Wp.pos.z - cur.pos.z)
+                onStatus("Last NAV WP cleared — S2 Scan ARMED inbound to probable net at WP${firstS2Wp.seq}!")
             }
             if (nextS2HandoffReached && nextLoiterCenter == null) {
-                val fallbackWp = s2Wps.firstOrNull() ?: wps.last()
+                val fallbackWp = firstS2Wp ?: wps.last()
                 nextLoiterCenter = Vec3(fallbackWp.pos.x, fallbackWp.groundY + handoffAltF, fallbackWp.pos.z)
+            }
+
+            fun startSnakeSearchAroundS2(approachHdg: Float) {
+                val center = nextLoiterCenter ?: firstS2Wp?.let { Vec3(it.pos.x, it.groundY + handoffAltF, it.pos.z) } ?: return
+                nextApproachHdg = approachHdg
+                nextSnakeWps = buildS2SnakeSearchPath(
+                    center = center,
+                    approachHdgRad = approachHdg,
+                    handoffAltM = handoffAltF,
+                    searchRadiusM = appCfg.loiterRadiusM.toFloat().coerceIn(35f, 150f),
+                    cruiseSpeedMs = cur.airspeedMs.coerceIn(10f, 38f),
+                    isMultirotor = latestFrame.isMultirotor
+                )
+                nextSnakeIdx = 0
+                nextLoiterActive = true
+                nextLoiterElapsed = 0f
             }
 
             var frontSees = false
@@ -700,27 +819,41 @@ internal fun Sim3DTab(
                 nextReappPhase = "IDLE"
                 nextMotorCut = false
             } else if (cur.detectStage == SimDetectStage.STAGE1_NAV) {
-                // Just crossed S2 Handoff -> wake DUAL_SCAN on both cameras!
-                nextStage = SimDetectStage.DUAL_SCAN
+                // Just passed last NAV WP -> enter straight-in S2_INBOUND_SCAN toward probable net at first S2 WP!
+                nextStage = SimDetectStage.S2_INBOUND_SCAN
                 nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                 nextFrontHits = 0
                 nextDownHits = 0
             } else if (!vTgt.enabled) {
-                nextStage = SimDetectStage.DUAL_SCAN
-                nextLoiterActive = true
-                nextLoiterElapsed += dt
-                nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
-                nextFrontHits = 0
-                nextDownHits = 0
-                nextReappBase = null
-                nextReappOut = null
-                nextReappPhase = "IDLE"
-                nextMotorCut = false
-                if (appCfg.searchTimeoutSec > 0 && nextLoiterElapsed >= appCfg.searchTimeoutSec.toFloat()) {
-                    nextStage = SimDetectStage.S2_TIMEOUT_RTL
+                if (cur.detectStage == SimDetectStage.S2_INBOUND_SCAN && distToS2Handoff > handoffCaptureM) {
+                    // Still flying straight inbound to first S2 WP scanning both cameras (no premature turn!)
+                    nextStage = SimDetectStage.S2_INBOUND_SCAN
                     nextLoiterActive = false
-                    nextDownPaused = true
-                    onStatus("S2 Search Timeout (${appCfg.searchTimeoutSec}s) — Returning Home (WP0)")
+                    nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                    nextFrontHits = 0
+                    nextDownHits = 0
+                } else {
+                    // Reached first S2 WP with no net spotted -> execute full Snake Search covering all blind spots!
+                    if (cur.detectStage != SimDetectStage.DUAL_SCAN || nextSnakeWps.isEmpty()) {
+                        startSnakeSearchAroundS2(cur.headingRad)
+                        onStatus("No net at WP${firstS2Wp?.seq ?: 0} — Starting Snake Search (${nextSnakeWps.size} pts)")
+                    }
+                    nextStage = SimDetectStage.DUAL_SCAN
+                    nextLoiterActive = true
+                    nextLoiterElapsed += dt
+                    nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                    nextFrontHits = 0
+                    nextDownHits = 0
+                    nextReappBase = null
+                    nextReappOut = null
+                    nextReappPhase = "IDLE"
+                    nextMotorCut = false
+                    if (appCfg.searchTimeoutSec > 0 && nextLoiterElapsed >= appCfg.searchTimeoutSec.toFloat()) {
+                        nextStage = SimDetectStage.S2_TIMEOUT_RTL
+                        nextLoiterActive = false
+                        nextDownPaused = true
+                        onStatus("S2 Snake Search Timeout (${appCfg.searchTimeoutSec}s) — Returning Home (WP0)")
+                    }
                 }
             } else if (cur.detectStage == SimDetectStage.GO_AROUND) {
                 nextMotorCut = false
@@ -816,8 +949,39 @@ internal fun Sim3DTab(
                         }
                     }
 
+                    SimDetectStage.S2_INBOUND_SCAN -> {
+                        nextMotorCut = false
+                        if (downSees) {
+                            nextDownHits += 1
+                            if (nextDownHits >= 2) {
+                                val (bPt, iPt) = buildAlignedReapproach()
+                                nextReappBase = bPt
+                                nextReappOut = iPt
+                                nextReappPhase = if (latestFrame.isMultirotor) "INBOUND" else "BASE"
+                                nextStage = SimDetectStage.DOWN_REAPPROACH
+                                nextLoiterActive = false
+                                nextDownPaused = true
+                                nextDownHits = 0
+                            }
+                        } else if (distToS2Handoff in 0f..handoffCaptureM) {
+                            // Overflew first S2 WP without seeing net -> immediately expand into Snake Search!
+                            startSnakeSearchAroundS2(cur.headingRad)
+                            nextStage = SimDetectStage.DUAL_SCAN
+                            nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            nextDownHits = 0
+                            onStatus("Net not at WP${firstS2Wp?.seq ?: 0} — Expanding into Snake Search (${nextSnakeWps.size} pts)")
+                        } else {
+                            nextDownHits = 0
+                            nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            nextLoiterActive = false
+                        }
+                    }
+
                     SimDetectStage.DUAL_SCAN -> {
                         nextMotorCut = false
+                        if (nextSnakeWps.isEmpty()) {
+                            startSnakeSearchAroundS2(cur.headingRad)
+                        }
                         if (downSees) {
                             nextDownHits += 1
                             if (nextDownHits >= 2) {
@@ -839,7 +1003,7 @@ internal fun Sim3DTab(
                                 nextStage = SimDetectStage.S2_TIMEOUT_RTL
                                 nextLoiterActive = false
                                 nextDownPaused = true
-                                onStatus("S2 Search Timeout (${appCfg.searchTimeoutSec}s) — Returning Home (WP0)")
+                                onStatus("S2 Snake Search Timeout (${appCfg.searchTimeoutSec}s) — Returning Home (WP0)")
                             }
                         }
                     }
@@ -889,26 +1053,28 @@ internal fun Sim3DTab(
                     cur.pos + Vec3(sin(cur.headingRad) * 120f, 0f, cos(cur.headingRad) * 120f)
                 }
 
+                SimDetectStage.S2_INBOUND_SCAN -> {
+                    // Fly straight & wings-level toward the first S2 WP (probable catching net) descending cleanly to handoffAltM!
+                    nextLoiterCenter ?: firstS2Wp?.let { Vec3(it.pos.x, it.groundY + handoffAltF, it.pos.z) } ?: wpTarget.pos
+                }
+
                 SimDetectStage.DUAL_SCAN -> {
-                    // Hold & LOITER smoothly above the S2 Handoff waypoint while sweeping both cameras!
-                    val lc = nextLoiterCenter
-                    if (lc != null) {
-                        val loiterR = if (latestFrame.isMultirotor) {
-                            min(22f, appCfg.loiterRadiusM.toFloat())
-                        } else {
-                            appCfg.loiterRadiusM.toFloat().coerceIn(35f, 150f)
+                    // Fixed-wing interleaved Snake (Boustrophedon) search pattern covering all blind spots around S2 WP!
+                    if (nextSnakeWps.isEmpty()) {
+                        startSnakeSearchAroundS2(cur.headingRad)
+                    }
+                    if (nextSnakeWps.isNotEmpty()) {
+                        var sIdx = nextSnakeIdx.coerceIn(0, nextSnakeWps.lastIndex)
+                        val curSnakePt = nextSnakeWps[sIdx]
+                        val distSnake = hypot((curSnakePt.x - cur.pos.x).toDouble(), (curSnakePt.z - cur.pos.z).toDouble()).toFloat()
+                        val snakeCaptureR = if (latestFrame.isMultirotor) 14f else 26f
+                        if (distSnake < snakeCaptureR) {
+                            sIdx = (sIdx + 1) % nextSnakeWps.size
+                            nextSnakeIdx = sIdx
                         }
-                        val rx = cur.pos.x - lc.x
-                        val rz = cur.pos.z - lc.z
-                        val radialAng = atan2(rx, rz)
-                        val carrotAng = radialAng + Math.toRadians(32.0).toFloat()
-                        Vec3(
-                            lc.x + sin(carrotAng) * loiterR,
-                            lc.y,
-                            lc.z + cos(carrotAng) * loiterR
-                        )
+                        nextSnakeWps[sIdx]
                     } else {
-                        wpTarget.pos
+                        nextLoiterCenter ?: wpTarget.pos
                     }
                 }
 
@@ -1217,16 +1383,26 @@ internal fun Sim3DTab(
             val captureRadius = if (latestFrame.isMultirotor) 14f else 24f
             if (!nextStallActive && nextStage == SimDetectStage.STAGE1_NAV && newDistWp < captureRadius) {
                 if (wpTarget.action == "STAGE2_HANDOFF") {
-                    // Reached S2 Handoff -> HOLD & LOITER above S2 scanning both cameras (do NOT return home!)
                     nextS2HandoffReached = true
                     nextLoiterCenter = Vec3(wpTarget.pos.x, wpTarget.groundY + handoffAltF, wpTarget.pos.z)
-                    nextLoiterActive = true
-                    nextLoiterElapsed = 0f
+                    startSnakeSearchAroundS2(cur.headingRad)
                     nextStage = SimDetectStage.DUAL_SCAN
                     nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
-                    onStatus("S2 Handoff reached (WP${wpTarget.seq}) — Loitering & waiting for detection!")
+                    onStatus("S2 WP${wpTarget.seq} reached — Starting Snake Search (${nextSnakeWps.size} pts)")
                 } else if (targetIdx + 1 < wps.size) {
                     nextTargetIdx = targetIdx + 1
+                    val upcomingWp = wps[nextTargetIdx]
+                    if (upcomingWp.action == "STAGE2_HANDOFF") {
+                        // Cleared last NAV WP -> arm S2 scan immediately on inbound corridor to probable net at first S2 WP!
+                        nextS2HandoffReached = true
+                        nextLoiterCenter = Vec3(upcomingWp.pos.x, upcomingWp.groundY + handoffAltF, upcomingWp.pos.z)
+                        nextLoiterActive = false
+                        nextLoiterElapsed = 0f
+                        nextApproachHdg = atan2(upcomingWp.pos.x - nextX, upcomingWp.pos.z - nextZ)
+                        nextStage = SimDetectStage.S2_INBOUND_SCAN
+                        nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                        onStatus("Cleared last NAV WP${wpTarget.seq} — S2 Scan ARMED inbound to WP${upcomingWp.seq}!")
+                    }
                 } else if (latestLoop) {
                     nextTargetIdx = 0
                 } else {
@@ -1240,6 +1416,8 @@ internal fun Sim3DTab(
                         nextS2HandoffReached = false
                         nextLoiterActive = false
                         nextLoiterElapsed = 0f
+                        nextSnakeWps = emptyList()
+                        nextSnakeIdx = 0
                         nextStage = SimDetectStage.STAGE1_NAV
                         onStatus("Returned Home (WP0) — looping mission")
                     } else {
@@ -1384,6 +1562,9 @@ internal fun Sim3DTab(
                 s2LoiterCenter = nextLoiterCenter,
                 s2LoiterActive = nextLoiterActive,
                 s2LoiterElapsedSec = nextLoiterElapsed,
+                s2SnakeWaypoints = nextSnakeWps,
+                s2SnakeWpIdx = nextSnakeIdx,
+                s2ApproachHdgRad = nextApproachHdg,
                 detectStage = nextStage,
                 downS2Paused = nextDownPaused,
                 frontSeesTarget = frontSees,
@@ -1715,6 +1896,7 @@ internal fun Sim3DTab(
                             flight.detectStage == SimDetectStage.STALL_CRASH || flight.flightTestFailed -> Color(0xF0B71C1C)
                             flight.stallActive -> Color(0xF0D32F2F)
                             flight.detectStage == SimDetectStage.STAGE1_NAV -> Color(0xD4102840)
+                            flight.detectStage == SimDetectStage.S2_INBOUND_SCAN -> Color(0xE600695C)
                             flight.detectStage == SimDetectStage.NET_CAPTURED -> Color(0xEB2E7D32)
                             flight.detectStage == SimDetectStage.GO_AROUND -> Color(0xEBAD1457)
                             flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL -> Color(0xEB455A64)
@@ -1731,13 +1913,18 @@ internal fun Sim3DTab(
                                 val distTxt = if (flight.distToS2HandoffM >= 0f) "${flight.distToS2HandoffM.roundToInt()}m to S2" else "No S2 WP"
                                 "STAGE1_NAV • $distTxt"
                             }
+                            flight.detectStage == SimDetectStage.S2_INBOUND_SCAN -> {
+                                val distTxt = if (flight.distToS2HandoffM >= 0f) "${flight.distToS2HandoffM.roundToInt()}m to Net WP" else "Scanning"
+                                "S2 INBOUND SCAN • $distTxt"
+                            }
                             flight.detectStage == SimDetectStage.DUAL_SCAN -> {
                                 val timerTxt = if (approachConfig.searchTimeoutSec > 0) {
                                     "${flight.s2LoiterElapsedSec.roundToInt()}/${approachConfig.searchTimeoutSec}s"
                                 } else {
                                     "${flight.s2LoiterElapsedSec.roundToInt()}s"
                                 }
-                                "S2 LOITER & SCAN • $timerTxt"
+                                val legTxt = if (flight.s2SnakeWaypoints.isNotEmpty()) " [Pt ${flight.s2SnakeWpIdx + 1}/${flight.s2SnakeWaypoints.size}]" else ""
+                                "S2 SNAKE SEARCH$legTxt • $timerTxt"
                             }
                             flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL -> "S2 TIMEOUT • RETURNING HOME"
                             flight.detectStage == SimDetectStage.DOWN_REAPPROACH -> "DOWN_REAPPROACH [${flight.reapproachPhase}] • ${flight.distToVirtualTargetM.roundToInt()}m"
@@ -1772,9 +1959,11 @@ internal fun Sim3DTab(
                                     flight.detectStage == SimDetectStage.NET_CAPTURED && flight.flightTestFailed ->
                                         flight.flightTestFailureReason.ifEmpty { flight.netImpactVerdict }
                                     flight.detectStage == SimDetectStage.STAGE1_NAV ->
-                                        "Front & Down S2: STANDBY (Starts after S2 Handoff)"
+                                        "Front & Down S2: STANDBY (Arms right after last NAV WP)"
+                                    flight.detectStage == SimDetectStage.S2_INBOUND_SCAN ->
+                                        "Scanning straight into S2 WP @ ${approachConfig.handoffAltM}m (probable net)"
                                     flight.detectStage == SimDetectStage.DUAL_SCAN ->
-                                        "Orbiting S2 (R=${approachConfig.loiterRadiusM}m @ ${approachConfig.handoffAltM}m) • Waiting for target"
+                                        "Snake Search around S2 (R=${approachConfig.loiterRadiusM}m @ ${approachConfig.handoffAltM}m) • Zero blind spots"
                                     flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL ->
                                         "No target spotted in ${approachConfig.searchTimeoutSec}s • Flying to WP0"
                                     flight.detectStage == SimDetectStage.NET_CAPTURED ->
@@ -2028,6 +2217,7 @@ internal fun Sim3DTab(
                                         Spacer(Modifier.weight(1f))
                                         val stColor = when (flight.detectStage) {
                                             SimDetectStage.STAGE1_NAV -> Color(0xFF90CAF9)
+                                            SimDetectStage.S2_INBOUND_SCAN -> Color(0xFF26A69A)
                                             SimDetectStage.NET_CAPTURED -> Color(0xFF66BB6A)
                                             SimDetectStage.GO_AROUND -> Color(0xFFFF80AB)
                                             SimDetectStage.STAGE2_FRONT -> Color(0xFFFF7043)
@@ -2065,7 +2255,8 @@ internal fun Sim3DTab(
                                         fontSize = 10.sp
                                     )
                                     val steerText = when (flight.detectStage) {
-                                        SimDetectStage.STAGE1_NAV -> "STAGE 1 NAV (WP${simWaypoints.getOrNull(flight.targetWpIdx)?.seq ?: 0}) • S2 Armed after Handoff"
+                                        SimDetectStage.STAGE1_NAV -> "STAGE 1 NAV (WP${simWaypoints.getOrNull(flight.targetWpIdx)?.seq ?: 0}) • S2 arms after last NAV WP"
+                                        SimDetectStage.S2_INBOUND_SCAN -> "S2 INBOUND SCAN → Probable Net at WP${simWaypoints.firstOrNull { it.action == "STAGE2_HANDOFF" }?.seq ?: 0}"
                                         SimDetectStage.NET_CAPTURED -> "Captured in Net @ ${fmt(flight.captureAglM.toDouble(), 1)}m AGL (Motor Cut)"
                                         SimDetectStage.GO_AROUND -> "GO-AROUND: Climbing back to ${approachConfig.handoffAltM}m search alt"
                                         SimDetectStage.STAGE2_FRONT -> if (flight.motorCutActive) {
@@ -2077,7 +2268,7 @@ internal fun Sim3DTab(
                                         SimDetectStage.STAGE2_COAST -> "GRACE COAST (Hold Heading 1.5s)"
                                         SimDetectStage.STALL_CRASH -> "FLIGHT TEST FAILED: ${flight.flightTestFailureReason}"
                                         SimDetectStage.S2_TIMEOUT_RTL -> "TIMEOUT RTL: Returning Home to WP0"
-                                        SimDetectStage.DUAL_SCAN -> "LOITERING ABOVE S2 (R=${approachConfig.loiterRadiusM}m • ${flight.s2LoiterElapsedSec.roundToInt()}s)"
+                                        SimDetectStage.DUAL_SCAN -> "SNAKE SEARCH (${flight.s2SnakeWpIdx + 1}/${flight.s2SnakeWaypoints.size.coerceAtLeast(1)} • ${flight.s2LoiterElapsedSec.roundToInt()}s)"
                                     }
                                     Text(steerText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE1F5FE))
                                 }
@@ -2087,13 +2278,13 @@ internal fun Sim3DTab(
                             Text("S2 Handoff & Virtual Net Targets", fontWeight = FontWeight.Bold, fontSize = 11.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
-                                    onClick = { spawnNetPastS2Handoff() },
+                                    onClick = { spawnNetAtS2Wp(lateralOffsetM = 0f, alongOffsetM = 0f, labelPrefix = "Net @ S2 WP") },
                                     enabled = simWaypoints.size >= 2,
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00838F), contentColor = Color.White),
                                     modifier = Modifier.weight(1f).height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Net Past S2", fontSize = 10.sp, maxLines = 1)
+                                    Text("Net at S2 WP", fontSize = 10.sp, maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = { jumpToS2Handoff() },
@@ -2127,12 +2318,12 @@ internal fun Sim3DTab(
 
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedButton(
-                                    onClick = { spawnVirtualTargetRelative(aheadM = 95f, rightM = 62f, presetLabel = "Side Offset") },
+                                    onClick = { spawnNetAtS2Wp(lateralOffsetM = 58f, alongOffsetM = 20f, labelPrefix = "Offset Net WP") },
                                     enabled = simWaypoints.size >= 2,
                                     modifier = Modifier.weight(1f).height(32.dp),
                                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                                 ) {
-                                    Text("Side Offset", fontSize = 10.sp, maxLines = 1)
+                                    Text("Net Offset", fontSize = 10.sp, maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -3303,18 +3494,43 @@ private fun DrawScope.drawSim3DScene(
             }
             drawPoly3D(gateRing, gateColor.copy(alpha = 0.16f), gateColor.copy(alpha = 0.85f), strokeW = 2.0f)
 
-            // Draw 3D airborne Loiter Search Orbit Ring at handoffAltM AGL above S2 waypoint
-            val orbitR = if (frameType.isMultirotor) min(22f, approachConfig.loiterRadiusM.toFloat()) else approachConfig.loiterRadiusM.toFloat()
-            val orbitAirY = wpGroundY + approachConfig.handoffAltM.toFloat()
-            val orbitColor = if (flight.s2LoiterActive) Color(0xEE00E676) else Color(0x6680DEEA)
-            val segs = 28
-            for (k in 0 until segs) {
-                val a0 = k * (2f * PI.toFloat() / segs)
-                val a1 = (k + 1) * (2f * PI.toFloat() / segs)
-                val pA = project(Vec3(wp.pos.x + cos(a0) * orbitR, orbitAirY, wp.pos.z + sin(a0) * orbitR))
-                val pB = project(Vec3(wp.pos.x + cos(a1) * orbitR, orbitAirY, wp.pos.z + sin(a1) * orbitR))
+            // Draw 3D airborne Interleaved Snake Search Pattern at handoffAltM AGL around first S2 WP!
+            val snakeAltM = approachConfig.handoffAltM.toFloat()
+            val snakePts = if (flight.s2SnakeWaypoints.isNotEmpty()) {
+                flight.s2SnakeWaypoints
+            } else {
+                val prevWp = if (i > 0) wps[i - 1] else wps.last()
+                val previewHdg = atan2(wp.pos.x - prevWp.pos.x, wp.pos.z - prevWp.pos.z)
+                buildS2SnakeSearchPath(
+                    center = Vec3(wp.pos.x, wp.groundY + snakeAltM, wp.pos.z),
+                    approachHdgRad = previewHdg,
+                    handoffAltM = snakeAltM,
+                    searchRadiusM = approachConfig.loiterRadiusM.toFloat().coerceIn(35f, 150f),
+                    cruiseSpeedMs = flight.airspeedMs.coerceIn(12f, 32f),
+                    isMultirotor = frameType.isMultirotor
+                )
+            }
+            val snakeActive = flight.s2LoiterActive && flight.detectStage == SimDetectStage.DUAL_SCAN
+            val snakeBaseCol = if (snakeActive) Color(0xDD00E676) else Color(0x5580DEEA)
+            for (k in snakePts.indices) {
+                val aPt = snakePts[k]
+                val bPt = snakePts[(k + 1) % snakePts.size]
+                val aGnd = grid?.let { sampleGridHeight(it, aPt.x, aPt.z) } ?: wp.groundY
+                val bGnd = grid?.let { sampleGridHeight(it, bPt.x, bPt.z) } ?: wp.groundY
+                val pA = project(scaledAirPos(aPt, aGnd))
+                val pB = project(scaledAirPos(bPt, bGnd))
                 if (pA != null && pB != null) {
-                    drawLine(orbitColor, Offset(pA.x, pA.y), Offset(pB.x, pB.y), strokeWidth = if (flight.s2LoiterActive) 2.4f else 1.4f)
+                    val isCurLeg = snakeActive && ((k + 1) % snakePts.size == flight.s2SnakeWpIdx)
+                    drawLine(
+                        color = if (isCurLeg) Color(0xFFFFEA00) else snakeBaseCol,
+                        start = Offset(pA.x, pA.y),
+                        end = Offset(pB.x, pB.y),
+                        strokeWidth = if (isCurLeg) 3.0f else if (snakeActive) 2.1f else 1.3f,
+                        cap = StrokeCap.Round
+                    )
+                }
+                if (snakeActive && k == flight.s2SnakeWpIdx && pA != null) {
+                    drawCircle(Color(0xFFFFEA00), radius = 5.0f, center = Offset(pA.x, pA.y))
                 }
             }
         }
