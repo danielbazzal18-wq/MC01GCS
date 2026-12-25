@@ -610,29 +610,29 @@ internal fun AirframeLabTab(
             }
             if (partsToSave.isEmpty()) {
                 onStatus("No visible STL part to export")
-                return@rememberLauncherForActivityResult
-            }
-            isProcessingCad = true
-            processingLabel = "Exporting full-res Binary .STL..."
-            Thread {
-                val triCount = runCatching {
-                    exportPartsToBinaryStlUri(
-                        context = context,
-                        uri = uri,
-                        parts = partsToSave,
-                        centerOnOrigin = pendingExportSelectedOnly
-                    )
-                }.getOrDefault(0)
-                mainHandler.post {
-                    isProcessingCad = false
-                    if (triCount > 0) {
-                        val scope = if (pendingExportSelectedOnly) partsToSave.first().name else "Full Frame (${partsToSave.size} parts)"
-                        onStatus("Exported $scope to Binary STL ($triCount tris, mm) — ready to slice & 3D print!")
-                    } else {
-                        onStatus("STL export failed — check storage destination")
+            } else {
+                isProcessingCad = true
+                processingLabel = "Exporting full-res Binary .STL..."
+                Thread {
+                    val triCount = runCatching {
+                        exportPartsToBinaryStlUri(
+                            context = context,
+                            uri = uri,
+                            parts = partsToSave,
+                            centerOnOrigin = pendingExportSelectedOnly
+                        )
+                    }.getOrDefault(0)
+                    mainHandler.post {
+                        isProcessingCad = false
+                        if (triCount > 0) {
+                            val scope = if (pendingExportSelectedOnly) partsToSave.first().name else "Full Frame (${partsToSave.size} parts)"
+                            onStatus("Exported $scope to Binary STL ($triCount tris, mm) — ready to slice & 3D print!")
+                        } else {
+                            onStatus("STL export failed — check storage destination")
+                        }
                     }
-                }
-            }.start()
+                }.start()
+            }
         }
     }
 
@@ -1662,7 +1662,7 @@ internal fun AirframeLabTab(
                                         Button(
                                             onClick = {
                                                 pendingExportSelectedOnly = true
-                                                val safeName = selectedPart.name.replace(Regex("[^A-Za-z0-9_\-]"), "_")
+                                                val safeName = selectedPart.name.replace(Regex("[^A-Za-z0-9_-]"), "_")
                                                 stlExportLauncher.launch("${safeName}_modified.stl")
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20), contentColor = Color.White),
@@ -1676,7 +1676,7 @@ internal fun AirframeLabTab(
                                         OutlinedButton(
                                             onClick = {
                                                 pendingExportSelectedOnly = false
-                                                val safeName = aircraftName.replace(Regex("[^A-Za-z0-9_\-]"), "_")
+                                                val safeName = aircraftName.replace(Regex("[^A-Za-z0-9_-]"), "_")
                                                 stlExportLauncher.launch("${safeName}_assembled.stl")
                                             },
                                             modifier = Modifier.weight(1f).height(32.dp),
