@@ -194,7 +194,7 @@ class MainActivity : ComponentActivity() {
         val osmdroidCache = File(osmdroidBase, "tiles").apply { mkdirs() }
         Configuration.getInstance().apply {
             load(applicationContext, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            userAgentValue = "GS/0.9.20 ($packageName)"
+            userAgentValue = "GS/0.9.21 ($packageName)"
             osmdroidBasePath = osmdroidBase
             osmdroidTileCache = osmdroidCache
         }
@@ -1544,7 +1544,7 @@ private fun MapTab(
                     val tapOverlay = MapEventsOverlay(object : MapEventsReceiver {
                         override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
                             if (p != null) {
-                                val alt = if (latestNextAction == "STAGE2_HANDOFF") latestS2HandoffAlt else (latestCruiseAlt.toIntOrNull() ?: 80)
+                                val alt = if (latestNextAction == "STAGE2_HANDOFF" || latestNextAction == "S2_LOITER") latestS2HandoffAlt else (latestCruiseAlt.toIntOrNull() ?: 80)
                                 val updated = latestWaypoints + Waypoint(
                                     seq = latestWaypoints.size,
                                     lat = p.latitude,
@@ -1666,13 +1666,30 @@ private fun MapTab(
                     mapView.overlays.add(boxLine)
                 }
 
-                if (waypoints.size >= 2) {
+                val navRouteWps = waypoints.filter { it.action != "S2_LOITER" }
+                val loiterRouteWps = waypoints.filter { it.action == "S2_LOITER" }
+                if (navRouteWps.size >= 2) {
                     val route = Polyline().apply {
-                        setPoints(waypoints.map { GeoPoint(it.lat, it.lon) })
+                        setPoints(navRouteWps.map { GeoPoint(it.lat, it.lon) })
                         outlinePaint.color = AndroidColor.CYAN
                         outlinePaint.strokeWidth = 6f
                     }
                     mapView.overlays.add(route)
+                }
+                if (loiterRouteWps.isNotEmpty()) {
+                    val s2Anchor = navRouteWps.firstOrNull { it.action == "STAGE2_HANDOFF" }
+                    val loiterGeo = ArrayList<GeoPoint>(loiterRouteWps.size + 2)
+                    if (s2Anchor != null) loiterGeo.add(GeoPoint(s2Anchor.lat, s2Anchor.lon))
+                    loiterRouteWps.forEach { loiterGeo.add(GeoPoint(it.lat, it.lon)) }
+                    if (loiterRouteWps.size >= 2) loiterGeo.add(GeoPoint(loiterRouteWps.first().lat, loiterRouteWps.first().lon))
+                    if (loiterGeo.size >= 2) {
+                        val loiterLine = Polyline().apply {
+                            setPoints(loiterGeo)
+                            outlinePaint.color = AndroidColor.rgb(0, 230, 118)
+                            outlinePaint.strokeWidth = 5.5f
+                        }
+                        mapView.overlays.add(loiterLine)
+                    }
                 }
 
                 waypoints.forEach { wp ->
@@ -1928,21 +1945,32 @@ private fun MapTab(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Tap:", fontSize = 11.sp)
                             FilterChip(
                                 selected = nextAction == "NAV",
                                 onClick = { nextAction = "NAV" },
-                                label = { Text("NAV", fontSize = 11.sp) },
+                                label = { Text("NAV", fontSize = 10.sp) },
                                 modifier = Modifier.height(28.dp)
                             )
                             FilterChip(
                                 selected = nextAction == "STAGE2_HANDOFF",
                                 onClick = { nextAction = "STAGE2_HANDOFF" },
-                                label = { Text("S2 HANDOFF", fontSize = 11.sp) },
+                                label = { Text("S2 WP", fontSize = 10.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                            FilterChip(
+                                selected = nextAction == "S2_LOITER",
+                                onClick = { nextAction = "S2_LOITER" },
+                                label = { Text("LOITER", fontSize = 10.sp) },
                                 modifier = Modifier.height(28.dp)
                             )
                             Spacer(Modifier.weight(1f))
-                            Text("${if (nextAction == "STAGE2_HANDOFF") approachConfig.handoffAltM else (cruiseAltText.toIntOrNull() ?: 80)}m", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (nextAction == "STAGE2_HANDOFF") Color(0xFFFFAB40) else Color.White)
+                            val tapAlt = if (nextAction == "STAGE2_HANDOFF" || nextAction == "S2_LOITER") approachConfig.handoffAltM else (cruiseAltText.toIntOrNull() ?: 80)
+                            val tapAltColor = when (nextAction) {
+                                "STAGE2_HANDOFF" -> Color(0xFFFFAB40)
+                                "S2_LOITER" -> Color(0xFF69F0AE)
+                                else -> Color.White
+                            }
+                            Text("${tapAlt}m", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = tapAltColor)
                         }
 
                         if (waypoints.isEmpty()) {
@@ -1967,7 +1995,7 @@ private fun MapTab(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text(
-                                            "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${if (wp.action == "STAGE2_HANDOFF") "S2" else "NAV"})",
+                                            "WP${wp.seq}: ${fmt(wp.lat, 5)}, ${fmt(wp.lon, 5)} (${wp.alt_m}m • ${when (wp.action) { "STAGE2_HANDOFF" -> "S2"; "S2_LOITER" -> "LOITER"; else -> "NAV" }})",
                                             style = MaterialTheme.typography.bodySmall,
                                             maxLines = 1,
                                             modifier = Modifier.weight(1f)
@@ -3290,7 +3318,7 @@ private fun downloadSatelliteAreaToMbTilesAsync(
                         }
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.20")
+                            .header("User-Agent", "GS/0.9.21")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->
@@ -3419,7 +3447,7 @@ private fun downloadTerrariumDemToMbTilesAsync(
                         val url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$yXyz.png"
                         val req = Request.Builder()
                             .url(url)
-                            .header("User-Agent", "GS/0.9.20")
+                            .header("User-Agent", "GS/0.9.21")
                             .build()
                         val bytes = runCatching {
                             http.newCall(req).execute().use { resp ->

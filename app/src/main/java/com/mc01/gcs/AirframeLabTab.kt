@@ -3415,7 +3415,7 @@ internal fun parseStlFloatArray(bytes: ByteArray): FloatArray {
     val isBinary = triCount > 0 && abs(bytes.size.toLong() - expectedBinarySize) <= 64L
 
     if (isBinary) {
-        val safeCount = min(triCount, (bytes.size - 84) / 50).coerceAtMost(250_000)
+        val safeCount = min(triCount, (bytes.size - 84) / 50).coerceAtMost(550_000)
         val out = FloatArray(safeCount * 9)
         var oi = 0
         for (i in 0 until safeCount) {

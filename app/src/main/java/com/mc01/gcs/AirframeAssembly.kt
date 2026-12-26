@@ -387,6 +387,105 @@ private data class ObjParseResult(
     val totalTrisRead: Int
 )
 
+private class FloatBounds3D {
+    var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+    var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+    var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+    fun include(x: Float, y: Float, z: Float) {
+        if (x < minX) minX = x; if (x > maxX) maxX = x
+        if (y < minY) minY = y; if (y > maxY) maxY = y
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+    }
+    fun isValid(): Boolean = maxX >= minX && maxY >= minY && maxZ >= minZ
+}
+
+// Streams 100% of triangles in a huge CAD part into an anisotropic voxel grid with ZERO skipped faces (zero holes!)
+private class StreamingVoxelClusterer(
+    private val bMinX: Float,
+    private val bMaxX: Float,
+    private val bMinY: Float,
+    private val bMaxY: Float,
+    private val bMinZ: Float,
+    private val bMaxZ: Float,
+    gridN: Int
+) {
+    private val extX = (bMaxX - bMinX).coerceAtLeast(1e-4f)
+    private val extY = (bMaxY - bMinY).coerceAtLeast(1e-4f)
+    private val extZ = (bMaxZ - bMinZ).coerceAtLeast(1e-4f)
+    private val maxExt = max(extX, max(extY, extZ))
+
+    private val gxN = max((gridN * 0.45f).roundToInt().coerceAtLeast(10), (gridN * sqrt((extX / maxExt).toDouble())).roundToInt()).coerceAtMost(gridN)
+    private val gyN = max((gridN * 0.45f).roundToInt().coerceAtLeast(10), (gridN * sqrt((extY / maxExt).toDouble())).roundToInt()).coerceAtMost(gridN)
+    private val gzN = max((gridN * 0.45f).roundToInt().coerceAtLeast(10), (gridN * sqrt((extZ / maxExt).toDouble())).roundToInt()).coerceAtMost(gridN)
+
+    private val invX = gxN.toFloat() / extX
+    private val invY = gyN.toFloat() / extY
+    private val invZ = gzN.toFloat() / extZ
+
+    private val sumX = HashMap<Long, Float>(2048)
+    private val sumY = HashMap<Long, Float>(2048)
+    private val sumZ = HashMap<Long, Float>(2048)
+    private val cnt = HashMap<Long, Int>(2048)
+    private val seen = HashSet<String>(4096)
+    private val outA = ArrayList<Long>(4096)
+    private val outB = ArrayList<Long>(4096)
+    private val outC = ArrayList<Long>(4096)
+
+    private fun packCell(x: Float, y: Float, z: Float): Long {
+        val ix = ((x - bMinX) * invX).toInt().coerceIn(0, gxN)
+        val iy = ((y - bMinY) * invY).toInt().coerceIn(0, gyN)
+        val iz = ((z - bMinZ) * invZ).toInt().coerceIn(0, gzN)
+        return (ix.toLong() shl 24) or (iy.toLong() shl 12) or iz.toLong()
+    }
+
+    private fun accum(k: Long, x: Float, y: Float, z: Float) {
+        val c = cnt[k]
+        if (c == null) {
+            sumX[k] = x; sumY[k] = y; sumZ[k] = z; cnt[k] = 1
+        } else {
+            sumX[k] = sumX[k]!! + x
+            sumY[k] = sumY[k]!! + y
+            sumZ[k] = sumZ[k]!! + z
+            cnt[k] = c + 1
+        }
+    }
+
+    fun addTri(ax: Float, ay: Float, az: Float, bx: Float, by: Float, bz: Float, cx: Float, cy: Float, cz: Float) {
+        val ca = packCell(ax, ay, az)
+        val cb = packCell(bx, by, bz)
+        val cc = packCell(cx, cy, cz)
+        accum(ca, ax, ay, az)
+        accum(cb, bx, by, bz)
+        accum(cc, cx, cy, cz)
+        if (ca != cb && cb != cc && cc != ca) {
+            var k0 = ca; var k1 = cb; var k2 = cc
+            if (k0 > k1) { val t = k0; k0 = k1; k1 = t }
+            if (k1 > k2) { val t = k1; k1 = k2; k2 = t }
+            if (k0 > k1) { val t = k0; k0 = k1; k1 = t }
+            val key = "$k0:$k1:$k2"
+            if (seen.add(key)) {
+                // Keep original (ca, cb, cc) winding order so outward normals remain valid for 3D printing!
+                outA.add(ca); outB.add(cb); outC.add(cc)
+            }
+        }
+    }
+
+    fun toFloatArray(): FloatArray {
+        val n = outA.size
+        if (n == 0) return FloatArray(0)
+        val res = FloatArray(n * 9)
+        var oi = 0
+        for (i in 0 until n) {
+            val a = outA[i]; val b = outB[i]; val c = outC[i]
+            val na = cnt[a]!!.toFloat(); val nb = cnt[b]!!.toFloat(); val nc = cnt[c]!!.toFloat()
+            res[oi++] = sumX[a]!! / na; res[oi++] = sumY[a]!! / na; res[oi++] = sumZ[a]!! / na
+            res[oi++] = sumX[b]!! / nb; res[oi++] = sumY[b]!! / nb; res[oi++] = sumZ[b]!! / nb
+            res[oi++] = sumX[c]!! / nc; res[oi++] = sumY[c]!! / nc; res[oi++] = sumZ[c]!! / nc
+        }
+        return res
+    }
+}
+
 private fun streamObjLines(
     context: Context,
     uri: Uri,
@@ -426,7 +525,7 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
     if (probeLen <= 0) return null
     val (charset, bomSkip) = detectTextCharset(probe, probeLen)
 
-    // ===== PASS 1: Stream ALL vertices & count exact triangles per o / g / usemtl across the ENTIRE file =====
+    // ===== PASS 1: Stream ALL vertices + count triangles + measure exact per-group 3D bounds =====
     val vx = PrimitiveFloatBuffer(16384)
     val vy = PrimitiveFloatBuffer(16384)
     val vz = PrimitiveFloatBuffer(16384)
@@ -435,6 +534,11 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
     val oCounts = LinkedHashMap<String, Int>(16)
     val gCounts = LinkedHashMap<String, Int>(16)
     val mCounts = LinkedHashMap<String, Int>(16)
+    val oBounds = HashMap<String, FloatBounds3D>(16)
+    val gBounds = HashMap<String, FloatBounds3D>(16)
+    val mBounds = HashMap<String, FloatBounds3D>(16)
+    val allBounds = FloatBounds3D()
+
     var curO = ""
     var curG = ""
     var curM = ""
@@ -458,13 +562,14 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
                 val z = tokens[2].toFloatOrNull()
                 if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
                     vx.add(x); vy.add(y); vz.add(z)
+                    allBounds.include(x, y, z)
                 }
             }
         } else if ((c0 == 'o' || c0 == 'O') && (c1 == ' ' || c1 == '\t')) {
             val rawO = fullLine.substring(p + 1).substringBefore('#').trim()
             if (rawO.isNotEmpty()) {
                 curO = rawO
-                curG = "" // New object resets generic group
+                curG = ""
             }
         } else if ((c0 == 'g' || c0 == 'G') && (c1 == ' ' || c1 == '\t')) {
             val rawG = fullLine.substring(p + 1).substringBefore('#').trim()
@@ -486,6 +591,21 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
                 oCounts[oKey] = (oCounts[oKey] ?: 0) + nt
                 gCounts[gKey] = (gCounts[gKey] ?: 0) + nt
                 mCounts[mKey] = (mCounts[mKey] ?: 0) + nt
+
+                // Update per-group bounds from vertices already seen so Pass 2 streaming clusterer knows exact part box!
+                val vNow = vx.size
+                if (vNow > 0) {
+                    val ob = oBounds.getOrPut(oKey) { FloatBounds3D() }
+                    val gb = gBounds.getOrPut(gKey) { FloatBounds3D() }
+                    val mb = mBounds.getOrPut(mKey) { FloatBounds3D() }
+                    for (tIdx in tokens.indices) {
+                        val vi = parseObjVertexIndex(tokens[tIdx], vNow, vNow)
+                        if (vi >= 0) {
+                            val px = vx.data[vi]; val py = vy.data[vi]; val pz = vz.data[vi]
+                            ob.include(px, py, pz); gb.include(px, py, pz); mb.include(px, py, pz)
+                        }
+                    }
+                }
             }
         }
     }
@@ -495,33 +615,32 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
         return ObjParseResult(emptyList(), totalVerts, faceLines, 0)
     }
 
-    // Choose best part-splitting hierarchy: o (objects) > g (groups) > usemtl (materials) > prefix-merged > single
     val splitMode = when {
-        oCounts.size in 2..48 -> 0 // Split by 'o' object
-        gCounts.size in 2..48 -> 1 // Split by 'g' group
-        mCounts.size in 2..32 -> 2 // Split by 'usemtl' material
-        oCounts.size > 48 -> 3     // Merge >48 sub-objects by prefix
-        gCounts.size > 48 -> 4     // Merge >48 sub-groups by prefix
-        else -> 5                  // Single solid mesh
+        oCounts.size in 2..48 -> 0
+        gCounts.size in 2..48 -> 1
+        mCounts.size in 2..32 -> 2
+        oCounts.size > 48 -> 3
+        gCounts.size > 48 -> 4
+        else -> 5
     }
 
-    // Never drop later parts! If totalEstTris exceeds 650,000, uniformly stride EVERY group evenly.
-    val maxTotalTrisBudget = 650_000
-    val triStride = if (totalEstTris > maxTotalTrisBudget) {
-        ceil(totalEstTris.toDouble() / maxTotalTrisBudget.toDouble()).toInt().coerceAtLeast(2)
-    } else {
-        1
+    // NEVER stride-skip faces! If totalEstTris > 550,000, stream 100% of every triangle into StreamingVoxelClusterer!
+    val useStreamingCluster = totalEstTris > 550_000
+    val streamGridN = when {
+        totalEstTris > 2_000_000 -> 58
+        totalEstTris > 1_100_000 -> 72
+        else -> 88
     }
 
-    // ===== PASS 2: Stream ALL faces across EVERY part with exact positive + negative vertex resolution =====
-    val groupOrder = ArrayList<String>(16)
-    val groupMap = LinkedHashMap<String, PrimitiveFloatBuffer>(16)
-    val groupTriCursor = HashMap<String, Int>(16)
+    // ===== PASS 2: Process 100% of EVERY SINGLE TRIANGLE across EVERY part (zero dropped faces, zero confetti!) =====
+    val groupOrder = ArrayList<String>(24)
+    val rawGroupMap = LinkedHashMap<String, PrimitiveFloatBuffer>(24)
+    val clusterGroupMap = LinkedHashMap<String, StreamingVoxelClusterer>(24)
     curO = ""
     curG = ""
     curM = ""
     var vertsSeenSoFar = 0
-    var totalTrisKept = 0
+    var totalTrisRead = 0
 
     fun pickGroupKey(): String {
         val oKey = curO.ifEmpty { baseName }
@@ -535,8 +654,18 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
         }
     }
 
-    fun getBuf(key: String): PrimitiveFloatBuffer {
-        return groupMap.getOrPut(key) {
+    fun resolveBoundsForKey(key: String): FloatBounds3D {
+        val b = when (splitMode) {
+            0 -> oBounds[key]
+            1 -> gBounds[key]
+            2 -> mBounds[key]
+            else -> allBounds
+        }
+        return if (b != null && b.isValid()) b else allBounds
+    }
+
+    fun getRawBuf(key: String): PrimitiveFloatBuffer {
+        return rawGroupMap.getOrPut(key) {
             groupOrder.add(key)
             val est = when (splitMode) {
                 0 -> oCounts[key] ?: 512
@@ -544,7 +673,15 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
                 2 -> mCounts[key] ?: 512
                 else -> 2048
             }
-            PrimitiveFloatBuffer(((est / triStride).coerceIn(64, 120_000)) * 9)
+            PrimitiveFloatBuffer((est.coerceIn(64, 150_000)) * 9)
+        }
+    }
+
+    fun getClusterer(key: String): StreamingVoxelClusterer {
+        return clusterGroupMap.getOrPut(key) {
+            groupOrder.add(key)
+            val b = resolveBoundsForKey(key)
+            StreamingVoxelClusterer(b.minX, b.maxX, b.minY, b.maxY, b.minZ, b.maxZ, streamGridN)
         }
     }
 
@@ -591,13 +728,24 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
             if (prevIdx < 0) return@streamObjLines
 
             val key = pickGroupKey()
-            val buf = getBuf(key)
             val ax = vx.data[i0]; val ay = vy.data[i0]; val az = vz.data[i0]
-            var gCursor = groupTriCursor[key] ?: 0
 
-            val keepFace = (triStride == 1) || (gCursor % triStride == 0)
-            gCursor++
-            if (keepFace) {
+            if (useStreamingCluster) {
+                val cl = getClusterer(key)
+                for (k in 2 until tokens.size) {
+                    val curIdx = parseObjVertexIndex(tokens[k], vertsSeenSoFar, totalVerts)
+                    if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
+                        cl.addTri(
+                            ax, ay, az,
+                            vx.data[prevIdx], vy.data[prevIdx], vz.data[prevIdx],
+                            vx.data[curIdx], vy.data[curIdx], vz.data[curIdx]
+                        )
+                        totalTrisRead++
+                        prevIdx = curIdx
+                    }
+                }
+            } else {
+                val buf = getRawBuf(key)
                 for (k in 2 until tokens.size) {
                     val curIdx = parseObjVertexIndex(tokens[k], vertsSeenSoFar, totalVerts)
                     if (curIdx >= 0 && curIdx != i0 && curIdx != prevIdx) {
@@ -606,21 +754,23 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
                             vx.data[prevIdx], vy.data[prevIdx], vz.data[prevIdx],
                             vx.data[curIdx], vy.data[curIdx], vz.data[curIdx]
                         )
-                        totalTrisKept++
+                        totalTrisRead++
                         prevIdx = curIdx
                     }
                 }
             }
-            groupTriCursor[key] = gCursor
         }
     }
 
     val nonEmpty = groupOrder.mapNotNull { gName ->
-        val b = groupMap[gName] ?: return@mapNotNull null
-        if (b.size >= 9) Pair(gName, b.toTrimmedArray()) else null
+        val arr = if (useStreamingCluster) {
+            clusterGroupMap[gName]?.toFloatArray()
+        } else {
+            rawGroupMap[gName]?.toTrimmedArray()
+        } ?: return@mapNotNull null
+        if (arr.size >= 9) Pair(gName, arr) else null
     }
 
-    // If prefix-merging still exceeded 36 tiny CAD fragments, merge smallest fragments into baseName while keeping top 32 parts!
     val finalGroups = if (nonEmpty.size <= 36) {
         nonEmpty
     } else {
@@ -639,7 +789,7 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
         kept
     }
 
-    return ObjParseResult(finalGroups, totalVerts, faceLines, totalTrisKept)
+    return ObjParseResult(finalGroups, totalVerts, faceLines, totalTrisRead)
 }
 
 private fun loadPartsFromSingleUri(

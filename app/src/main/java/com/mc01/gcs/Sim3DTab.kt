@@ -80,6 +80,17 @@ private enum class SimDetectStage(val label: String) {
     NET_CAPTURED("NET_CAPTURED")
 }
 
+private enum class S2LoiterMode(val label: String) {
+    CUSTOM("Custom Pts"),
+    AUTO_SNAKE("Auto Snake")
+}
+
+private data class CustomLoiterOffset(
+    val alongM: Float,  // + forward past S2 WP, - behind S2 WP
+    val acrossM: Float, // + right of inbound track, - left
+    val altAglM: Float
+)
+
 private data class Vec3(val x: Float, val y: Float, val z: Float) {
     operator fun plus(o: Vec3) = Vec3(x + o.x, y + o.y, z + o.z)
     operator fun minus(o: Vec3) = Vec3(x - o.x, y - o.y, z - o.z)
@@ -273,6 +284,36 @@ private fun buildS2SnakeSearchPath(
     return out
 }
 
+private fun resolveCustomLoiterWorldPoints(
+    wps: List<SimWaypoint3D>,
+    s2Wp: SimWaypoint3D?,
+    approachHdgRad: Float,
+    customOffsets: List<CustomLoiterOffset>,
+    handoffAltM: Float,
+    grid: TerrainGrid?
+): List<Vec3> {
+    // 1. Prefer user-edited 3D Sim custom points if present; otherwise use Map-placed S2_LOITER waypoints!
+    if (customOffsets.isNotEmpty() && s2Wp != null) {
+        val fwdX = sin(approachHdgRad)
+        val fwdZ = cos(approachHdgRad)
+        val rightX = cos(approachHdgRad)
+        val rightZ = -sin(approachHdgRad)
+        return customOffsets.map { off ->
+            val wx = s2Wp.pos.x + fwdX * off.alongM + rightX * off.acrossM
+            val wz = s2Wp.pos.z + fwdZ * off.alongM + rightZ * off.acrossM
+            val gnd = grid?.let { sampleGridHeight(it, wx, wz) } ?: s2Wp.groundY
+            Vec3(wx, gnd + off.altAglM.coerceIn(15f, 150f), wz)
+        }
+    }
+    val mapLoiters = wps.filter { it.action == "S2_LOITER" }
+    if (mapLoiters.isNotEmpty()) {
+        return mapLoiters.map { wp ->
+            Vec3(wp.pos.x, wp.groundY + (wp.aglMeters.takeIf { it >= 10 }?.toFloat() ?: handoffAltM), wp.pos.z)
+        }
+    }
+    return emptyList()
+}
+
 private data class ProjectedPoint(val x: Float, val y: Float, val depth: Float)
 
 private data class SimCadTri(
@@ -342,6 +383,19 @@ internal fun Sim3DTab(
     var reapproachOffsetM by remember { mutableFloatStateOf(130f) }
     var showCameraFov by remember { mutableStateOf(true) }
     var virtualTarget by remember { mutableStateOf(VirtualTargetState()) }
+    var s2LoiterMode by remember { mutableStateOf(S2LoiterMode.CUSTOM) }
+    var customLoiterOffsets by remember {
+        mutableStateOf(
+            listOf(
+                CustomLoiterOffset(alongM = 85f, acrossM = 0f, altAglM = 35f),
+                CustomLoiterOffset(alongM = 85f, acrossM = 75f, altAglM = 35f),
+                CustomLoiterOffset(alongM = -85f, acrossM = 75f, altAglM = 35f),
+                CustomLoiterOffset(alongM = -85f, acrossM = -75f, altAglM = 35f),
+                CustomLoiterOffset(alongM = 85f, acrossM = -75f, altAglM = 35f)
+            )
+        )
+    }
+    var selectedLoiterPtIdx by remember { mutableIntStateOf(0) }
 
     // Optional Wing Flaps (auto-enabled when deployed tested airframe includes added wing flaps!)
     var wingFlapsEnabled by remember(testedAirframe?.sourceLabel) {
@@ -387,12 +441,14 @@ internal fun Sim3DTab(
     }
 
     fun resetFlightToStart(wps: List<SimWaypoint3D>) {
-        if (wps.isEmpty()) {
+        val navWps = wps.filter { it.action != "S2_LOITER" }.ifEmpty { wps }
+        if (navWps.isEmpty()) {
             flight = SimFlightState()
             return
         }
-        val start = wps.first()
-        val next = wps.getOrNull(1) ?: start
+        val start = navWps.first()
+        val next = navWps.getOrNull(1) ?: start
+        val nextOrigIdx = wps.indexOf(next).coerceAtLeast(0)
         val initTrack = atan2(next.pos.x - start.pos.x, next.pos.z - start.pos.z)
         val dist = hypot((next.pos.x - start.pos.x).toDouble(), (next.pos.z - start.pos.z).toDouble()).toFloat()
         val rawInitAirspeed = if (weatherAutoAdjust) {
@@ -423,18 +479,18 @@ internal fun Sim3DTab(
             rollRad = 0f,
             rotorSpinRad = 0f,
             simTimeSec = 0f,
-            targetWpIdx = if (wps.size > 1) 1 else 0,
+            targetWpIdx = nextOrigIdx,
             distToTargetM = dist,
-            stage2Active = (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF"),
-            s2HandoffReached = (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF"),
+            stage2Active = (next.action == "STAGE2_HANDOFF"),
+            s2HandoffReached = (next.action == "STAGE2_HANDOFF"),
             distToS2HandoffM = wps.firstOrNull { it.action == "STAGE2_HANDOFF" }?.let { s2 ->
                 hypot((s2.pos.x - start.pos.x).toDouble(), (s2.pos.z - start.pos.z).toDouble()).toFloat()
             } ?: -1f,
             s2SnakeWaypoints = emptyList(),
             s2SnakeWpIdx = 0,
             s2ApproachHdgRad = initTrack,
-            detectStage = if (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF") SimDetectStage.S2_INBOUND_SCAN else SimDetectStage.STAGE1_NAV,
-            downS2Paused = if (wps.size > 1 && wps[1].action == "STAGE2_HANDOFF") (simS2CamMode == SimS2CamMode.FRONT) else true,
+            detectStage = if (next.action == "STAGE2_HANDOFF") SimDetectStage.S2_INBOUND_SCAN else SimDetectStage.STAGE1_NAV,
+            downS2Paused = if (next.action == "STAGE2_HANDOFF") (simS2CamMode == SimS2CamMode.FRONT) else true,
             ch2Pwm = 1500,
             ch3Pwm = 1500,
             ch4Pwm = 1500,
@@ -616,6 +672,8 @@ internal fun Sim3DTab(
     val latestAutoAdjust by rememberUpdatedState(weatherAutoAdjust)
     val latestS2Mode by rememberUpdatedState(simS2CamMode)
     val latestReappOffset by rememberUpdatedState(reapproachOffsetM)
+    val latestLoiterMode by rememberUpdatedState(s2LoiterMode)
+    val latestCustomLoiters by rememberUpdatedState(customLoiterOffsets)
     val latestVirtualTarget by rememberUpdatedState(virtualTarget)
     val latestApproach by rememberUpdatedState(approachConfig)
     val latestTested by rememberUpdatedState(testedAirframe)
@@ -700,14 +758,30 @@ internal fun Sim3DTab(
             fun startSnakeSearchAroundS2(approachHdg: Float) {
                 val center = nextLoiterCenter ?: firstS2Wp?.let { Vec3(it.pos.x, it.groundY + handoffAltF, it.pos.z) } ?: return
                 nextApproachHdg = approachHdg
-                nextSnakeWps = buildS2SnakeSearchPath(
-                    center = center,
-                    approachHdgRad = approachHdg,
-                    handoffAltM = handoffAltF,
-                    searchRadiusM = appCfg.loiterRadiusM.toFloat().coerceIn(35f, 150f),
-                    cruiseSpeedMs = cur.airspeedMs.coerceIn(10f, 38f),
-                    isMultirotor = latestFrame.isMultirotor
-                )
+                val customPts = if (latestLoiterMode == S2LoiterMode.CUSTOM) {
+                    resolveCustomLoiterWorldPoints(
+                        wps = wps,
+                        s2Wp = firstS2Wp,
+                        approachHdgRad = approachHdg,
+                        customOffsets = latestCustomLoiters,
+                        handoffAltM = handoffAltF,
+                        grid = terrainGrid
+                    )
+                } else {
+                    emptyList()
+                }
+                nextSnakeWps = if (customPts.isNotEmpty()) {
+                    customPts
+                } else {
+                    buildS2SnakeSearchPath(
+                        center = center,
+                        approachHdgRad = approachHdg,
+                        handoffAltM = handoffAltF,
+                        searchRadiusM = appCfg.loiterRadiusM.toFloat().coerceIn(35f, 150f),
+                        cruiseSpeedMs = cur.airspeedMs.coerceIn(10f, 38f),
+                        isMultirotor = latestFrame.isMultirotor
+                    )
+                }
                 nextSnakeIdx = 0
                 nextLoiterActive = true
                 nextLoiterElapsed = 0f
@@ -1059,7 +1133,21 @@ internal fun Sim3DTab(
                 }
 
                 SimDetectStage.DUAL_SCAN -> {
-                    // Fixed-wing interleaved Snake (Boustrophedon) search pattern covering all blind spots around S2 WP!
+                    // Follow Custom S2 Loiter Points (from Map S2_LOITER or in-sim editor) or Auto Snake!
+                    if (latestLoiterMode == S2LoiterMode.CUSTOM) {
+                        val liveCustom = resolveCustomLoiterWorldPoints(
+                            wps = wps,
+                            s2Wp = firstS2Wp,
+                            approachHdgRad = nextApproachHdg,
+                            customOffsets = latestCustomLoiters,
+                            handoffAltM = handoffAltF,
+                            grid = terrainGrid
+                        )
+                        if (liveCustom.isNotEmpty()) {
+                            nextSnakeWps = liveCustom
+                            nextSnakeIdx = nextSnakeIdx.coerceIn(0, liveCustom.lastIndex)
+                        }
+                    }
                     if (nextSnakeWps.isEmpty()) {
                         startSnakeSearchAroundS2(cur.headingRad)
                     }
@@ -1389,24 +1477,27 @@ internal fun Sim3DTab(
                     nextStage = SimDetectStage.DUAL_SCAN
                     nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
                     onStatus("S2 WP${wpTarget.seq} reached — Starting Snake Search (${nextSnakeWps.size} pts)")
-                } else if (targetIdx + 1 < wps.size) {
-                    nextTargetIdx = targetIdx + 1
-                    val upcomingWp = wps[nextTargetIdx]
-                    if (upcomingWp.action == "STAGE2_HANDOFF") {
-                        // Cleared last NAV WP -> arm S2 scan immediately on inbound corridor to probable net at first S2 WP!
-                        nextS2HandoffReached = true
-                        nextLoiterCenter = Vec3(upcomingWp.pos.x, upcomingWp.groundY + handoffAltF, upcomingWp.pos.z)
-                        nextLoiterActive = false
-                        nextLoiterElapsed = 0f
-                        nextApproachHdg = atan2(upcomingWp.pos.x - nextX, upcomingWp.pos.z - nextZ)
-                        nextStage = SimDetectStage.S2_INBOUND_SCAN
-                        nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
-                        onStatus("Cleared last NAV WP${wpTarget.seq} — S2 Scan ARMED inbound to WP${upcomingWp.seq}!")
-                    }
-                } else if (latestLoop) {
-                    nextTargetIdx = 0
                 } else {
-                    isPlaying = false
+                    val nextNavIdx = ((targetIdx + 1) until wps.size).firstOrNull { wps[it].action != "S2_LOITER" }
+                    if (nextNavIdx != null) {
+                        nextTargetIdx = nextNavIdx
+                        val upcomingWp = wps[nextTargetIdx]
+                        if (upcomingWp.action == "STAGE2_HANDOFF") {
+                            // Cleared last NAV WP -> arm S2 scan immediately on inbound corridor to probable net at first S2 WP!
+                            nextS2HandoffReached = true
+                            nextLoiterCenter = Vec3(upcomingWp.pos.x, upcomingWp.groundY + handoffAltF, upcomingWp.pos.z)
+                            nextLoiterActive = false
+                            nextLoiterElapsed = 0f
+                            nextApproachHdg = atan2(upcomingWp.pos.x - nextX, upcomingWp.pos.z - nextZ)
+                            nextStage = SimDetectStage.S2_INBOUND_SCAN
+                            nextDownPaused = (latestS2Mode == SimS2CamMode.FRONT)
+                            onStatus("Cleared last NAV WP${wpTarget.seq} — S2 Scan ARMED inbound to WP${upcomingWp.seq}!")
+                        }
+                    } else if (latestLoop) {
+                        nextTargetIdx = wps.indexOfFirst { it.action != "S2_LOITER" }.coerceAtLeast(0)
+                    } else {
+                        isPlaying = false
+                    }
                 }
             } else if (nextStage == SimDetectStage.S2_TIMEOUT_RTL) {
                 val homeDist = hypot((wps.first().pos.x - nextX).toDouble(), (wps.first().pos.z - nextZ).toDouble()).toFloat()
@@ -1735,6 +1826,9 @@ internal fun Sim3DTab(
                             showWingFlaps = wingFlapsEnabled,
                             flapDeployPct = flapDeployPct,
                             showTailXRay = showTailXRay,
+                            s2LoiterMode = s2LoiterMode,
+                            customLoiterOffsets = customLoiterOffsets,
+                            selectedLoiterPtIdx = selectedLoiterPtIdx,
                             camMode = camMode,
                             orbitYawDeg = orbitYawDeg,
                             orbitPitchDeg = orbitPitchDeg,
@@ -1923,8 +2017,9 @@ internal fun Sim3DTab(
                                 } else {
                                     "${flight.s2LoiterElapsedSec.roundToInt()}s"
                                 }
-                                val legTxt = if (flight.s2SnakeWaypoints.isNotEmpty()) " [Pt ${flight.s2SnakeWpIdx + 1}/${flight.s2SnakeWaypoints.size}]" else ""
-                                "S2 SNAKE SEARCH$legTxt • $timerTxt"
+                                val legTxt = if (flight.s2SnakeWaypoints.isNotEmpty()) " [P${flight.s2SnakeWpIdx + 1}/${flight.s2SnakeWaypoints.size}]" else ""
+                                val modeName = if (s2LoiterMode == S2LoiterMode.CUSTOM) "CUSTOM LOITER" else "SNAKE SEARCH"
+                                "S2 $modeName$legTxt • $timerTxt"
                             }
                             flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL -> "S2 TIMEOUT • RETURNING HOME"
                             flight.detectStage == SimDetectStage.DOWN_REAPPROACH -> "DOWN_REAPPROACH [${flight.reapproachPhase}] • ${flight.distToVirtualTargetM.roundToInt()}m"
@@ -1963,7 +2058,7 @@ internal fun Sim3DTab(
                                     flight.detectStage == SimDetectStage.S2_INBOUND_SCAN ->
                                         "Scanning straight into S2 WP @ ${approachConfig.handoffAltM}m (probable net)"
                                     flight.detectStage == SimDetectStage.DUAL_SCAN ->
-                                        "Snake Search around S2 (R=${approachConfig.loiterRadiusM}m @ ${approachConfig.handoffAltM}m) • Zero blind spots"
+                                        if (s2LoiterMode == S2LoiterMode.CUSTOM) "Following Custom Loiter Points around S2 @ ${approachConfig.handoffAltM}m" else "Auto Snake Search around S2 (R=${approachConfig.loiterRadiusM}m @ ${approachConfig.handoffAltM}m)"
                                     flight.detectStage == SimDetectStage.S2_TIMEOUT_RTL ->
                                         "No target spotted in ${approachConfig.searchTimeoutSec}s • Flying to WP0"
                                     flight.detectStage == SimDetectStage.NET_CAPTURED ->
@@ -2483,6 +2578,174 @@ internal fun Sim3DTab(
                                 )
                             }
 
+                            // ===== CUSTOMIZABLE S2 LOITER PATH AROUND S2 WP =====
+                            val mapLoiterCount = simWaypoints.count { it.action == "S2_LOITER" }
+                            Surface(
+                                color = Color(0x550C2B33),
+                                shape = RoundedCornerShape(8.dp),
+                                border = GlassCardBorder,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            "S2 Loiter Path",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF69F0AE),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        S2LoiterMode.entries.forEach { lm ->
+                                            FilterChip(
+                                                selected = s2LoiterMode == lm,
+                                                onClick = { s2LoiterMode = lm },
+                                                label = { Text(lm.label, fontSize = 9.sp, maxLines = 1) },
+                                                modifier = Modifier.height(24.dp)
+                                            )
+                                        }
+                                    }
+
+                                    if (s2LoiterMode == S2LoiterMode.CUSTOM) {
+                                        val srcNote = when {
+                                            customLoiterOffsets.isNotEmpty() -> "Editing ${customLoiterOffsets.size} custom points around S2 WP (or Clear to use Map LOITER pins)"
+                                            mapLoiterCount > 0 -> "Using $mapLoiterCount Map S2 LOITER waypoints (tap + Add Pt to override here)"
+                                            else -> "No custom points — add points below or place LOITER pins on Map tab"
+                                        }
+                                        Text(srcNote, fontSize = 9.sp, color = Color(0xFFB0BEC5))
+
+                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth()) {
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    val idxNext = customLoiterOffsets.size
+                                                    val ang = idxNext * (2.0 * PI / 6.0)
+                                                    val r = approachConfig.loiterRadiusM.toFloat().coerceIn(45f, 120f)
+                                                    val nextPt = CustomLoiterOffset(
+                                                        alongM = (cos(ang) * r).roundToInt().toFloat(),
+                                                        acrossM = (sin(ang) * r).roundToInt().toFloat(),
+                                                        altAglM = approachConfig.handoffAltM.toFloat()
+                                                    )
+                                                    customLoiterOffsets = customLoiterOffsets + nextPt
+                                                    selectedLoiterPtIdx = customLoiterOffsets.lastIndex
+                                                    onStatus("Added custom loiter point P${customLoiterOffsets.size} around S2 WP")
+                                                },
+                                                modifier = Modifier.weight(1.1f).height(26.dp),
+                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                            ) { Text("+ Add Pt", fontSize = 9.sp, maxLines = 1) }
+
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val r = approachConfig.loiterRadiusM.toFloat().coerceIn(45f, 130f)
+                                                    val alt = approachConfig.handoffAltM.toFloat()
+                                                    customLoiterOffsets = listOf(
+                                                        CustomLoiterOffset(r, -r, alt),
+                                                        CustomLoiterOffset(r, r, alt),
+                                                        CustomLoiterOffset(-r, r, alt),
+                                                        CustomLoiterOffset(-r, -r, alt)
+                                                    )
+                                                    selectedLoiterPtIdx = 0
+                                                    onStatus("Loaded 4-point Box loiter around S2 WP")
+                                                },
+                                                modifier = Modifier.weight(0.9f).height(26.dp),
+                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                            ) { Text("Box (4)", fontSize = 9.sp, maxLines = 1) }
+
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val r = approachConfig.loiterRadiusM.toFloat().coerceIn(45f, 130f)
+                                                    val alt = approachConfig.handoffAltM.toFloat()
+                                                    customLoiterOffsets = listOf(
+                                                        CustomLoiterOffset(r, 0f, alt),
+                                                        CustomLoiterOffset(r, r * 0.85f, alt),
+                                                        CustomLoiterOffset(-r, r * 0.85f, alt),
+                                                        CustomLoiterOffset(-r, -r * 0.85f, alt),
+                                                        CustomLoiterOffset(r, -r * 0.85f, alt),
+                                                        CustomLoiterOffset(-r, 0f, alt)
+                                                    )
+                                                    selectedLoiterPtIdx = 0
+                                                    onStatus("Loaded 6-point editable Snake path around S2 WP")
+                                                },
+                                                modifier = Modifier.weight(1f).height(26.dp),
+                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                            ) { Text("Snake (6)", fontSize = 9.sp, maxLines = 1) }
+
+                                            OutlinedButton(
+                                                onClick = {
+                                                    customLoiterOffsets = emptyList()
+                                                    selectedLoiterPtIdx = 0
+                                                    onStatus(if (mapLoiterCount > 0) "Cleared in-sim points — using $mapLoiterCount Map LOITER pins" else "Cleared custom loiter points")
+                                                },
+                                                modifier = Modifier.height(26.dp),
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                            ) { Text("Clear", fontSize = 9.sp) }
+                                        }
+
+                                        if (customLoiterOffsets.isNotEmpty()) {
+                                            val safeSel = selectedLoiterPtIdx.coerceIn(0, customLoiterOffsets.lastIndex)
+                                            customLoiterOffsets.chunked(5).forEachIndexed { rowIdx, rowPts ->
+                                                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth()) {
+                                                    rowPts.forEachIndexed { colIdx, _ ->
+                                                        val pIdx = rowIdx * 5 + colIdx
+                                                        FilterChip(
+                                                            selected = pIdx == safeSel,
+                                                            onClick = { selectedLoiterPtIdx = pIdx },
+                                                            label = { Text("P${pIdx + 1}", fontSize = 9.sp) },
+                                                            modifier = Modifier.weight(1f).height(24.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            val selPt = customLoiterOffsets[safeSel]
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    "P${safeSel + 1}: Fwd ${selPt.alongM.roundToInt()}m • Side ${selPt.acrossM.roundToInt()}m • Alt ${selPt.altAglM.roundToInt()}m",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFFFFEE58),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                TextButton(
+                                                    onClick = {
+                                                        customLoiterOffsets = customLoiterOffsets.filterIndexed { idx, _ -> idx != safeSel }
+                                                        selectedLoiterPtIdx = (safeSel - 1).coerceAtLeast(0)
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(20.dp)
+                                                ) { Text("Del", fontSize = 9.sp, color = Color(0xFFEF5350)) }
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Slider(
+                                                    value = selPt.alongM.coerceIn(-220f, 220f),
+                                                    onValueChange = { v ->
+                                                        val snapped = (v / 5f).roundToInt() * 5f
+                                                        customLoiterOffsets = customLoiterOffsets.mapIndexed { idx, pt -> if (idx == safeSel) pt.copy(alongM = snapped) else pt }
+                                                    },
+                                                    valueRange = -220f..220f,
+                                                    modifier = Modifier.weight(1f).height(22.dp)
+                                                )
+                                                Slider(
+                                                    value = selPt.acrossM.coerceIn(-220f, 220f),
+                                                    onValueChange = { v ->
+                                                        val snapped = (v / 5f).roundToInt() * 5f
+                                                        customLoiterOffsets = customLoiterOffsets.mapIndexed { idx, pt -> if (idx == safeSel) pt.copy(acrossM = snapped) else pt }
+                                                    },
+                                                    valueRange = -220f..220f,
+                                                    modifier = Modifier.weight(1f).height(22.dp)
+                                                )
+                                                Slider(
+                                                    value = selPt.altAglM.coerceIn(15f, 120f),
+                                                    onValueChange = { v ->
+                                                        val snapped = (v / 5f).roundToInt() * 5f
+                                                        customLoiterOffsets = customLoiterOffsets.mapIndexed { idx, pt -> if (idx == safeSel) pt.copy(altAglM = snapped) else pt }
+                                                    },
+                                                    valueRange = 15f..120f,
+                                                    modifier = Modifier.weight(0.75f).height(22.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             Text(
                                 "S2 Loiter R: ${approachConfig.loiterRadiusM}m  •  Wait: ${if (approachConfig.searchTimeoutSec == 0) "∞ (Hold)" else "${approachConfig.searchTimeoutSec}s → RTL"}",
                                 style = MaterialTheme.typography.bodySmall
@@ -2993,6 +3256,9 @@ private fun DrawScope.drawSim3DScene(
     showWingFlaps: Boolean,
     flapDeployPct: Float = 0f,
     showTailXRay: Boolean = false,
+    s2LoiterMode: S2LoiterMode = S2LoiterMode.CUSTOM,
+    customLoiterOffsets: List<CustomLoiterOffset> = emptyList(),
+    selectedLoiterPtIdx: Int = 0,
     camMode: SimCamMode,
     orbitYawDeg: Float,
     orbitPitchDeg: Float,
@@ -3479,9 +3745,11 @@ private fun DrawScope.drawSim3DScene(
         val groundP = project(Vec3(wp.pos.x, wpGroundY, wp.pos.z))
         val airP = project(wpAirPos)
         val isS2 = wp.action == "STAGE2_HANDOFF"
+        val isMapLoiter = wp.action == "S2_LOITER"
         val isTarget = i == flight.targetWpIdx
         val pillarColor = when {
             isS2 -> Color(0xFFFF7043)
+            isMapLoiter -> Color(0xFF69F0AE)
             isTarget -> Color(0xFFFFEE58)
             else -> Color(0xFF4DD0E1)
         }
@@ -3494,14 +3762,26 @@ private fun DrawScope.drawSim3DScene(
             }
             drawPoly3D(gateRing, gateColor.copy(alpha = 0.16f), gateColor.copy(alpha = 0.85f), strokeW = 2.0f)
 
-            // Draw 3D airborne Interleaved Snake Search Pattern at handoffAltM AGL around first S2 WP!
+            // Draw 3D airborne Custom S2 Loiter Path (or Auto Snake) around S2 WP!
             val snakeAltM = approachConfig.handoffAltM.toFloat()
-            val snakePts = if (flight.s2SnakeWaypoints.isNotEmpty()) {
-                flight.s2SnakeWaypoints
+            val prevNavWp = ((i - 1) downTo 0).firstOrNull { wps[it].action != "S2_LOITER" }?.let { wps[it] } ?: wps.first()
+            val previewHdg = if (flight.s2LoiterActive) flight.s2ApproachHdgRad else atan2(wp.pos.x - prevNavWp.pos.x, wp.pos.z - prevNavWp.pos.z)
+            val customPreviewPts = if (s2LoiterMode == S2LoiterMode.CUSTOM) {
+                resolveCustomLoiterWorldPoints(
+                    wps = wps,
+                    s2Wp = wp,
+                    approachHdgRad = previewHdg,
+                    customOffsets = customLoiterOffsets,
+                    handoffAltM = snakeAltM,
+                    grid = grid
+                )
             } else {
-                val prevWp = if (i > 0) wps[i - 1] else wps.last()
-                val previewHdg = atan2(wp.pos.x - prevWp.pos.x, wp.pos.z - prevWp.pos.z)
-                buildS2SnakeSearchPath(
+                emptyList()
+            }
+            val snakePts = when {
+                s2LoiterMode == S2LoiterMode.CUSTOM && customPreviewPts.isNotEmpty() -> customPreviewPts
+                flight.s2SnakeWaypoints.isNotEmpty() -> flight.s2SnakeWaypoints
+                else -> buildS2SnakeSearchPath(
                     center = Vec3(wp.pos.x, wp.groundY + snakeAltM, wp.pos.z),
                     approachHdgRad = previewHdg,
                     handoffAltM = snakeAltM,
@@ -3511,7 +3791,8 @@ private fun DrawScope.drawSim3DScene(
                 )
             }
             val snakeActive = flight.s2LoiterActive && flight.detectStage == SimDetectStage.DUAL_SCAN
-            val snakeBaseCol = if (snakeActive) Color(0xDD00E676) else Color(0x5580DEEA)
+            val isCustomDraw = s2LoiterMode == S2LoiterMode.CUSTOM && customPreviewPts.isNotEmpty()
+            val snakeBaseCol = if (snakeActive) Color(0xEE00E676) else if (isCustomDraw) Color(0xBB69F0AE) else Color(0x5580DEEA)
             for (k in snakePts.indices) {
                 val aPt = snakePts[k]
                 val bPt = snakePts[(k + 1) % snakePts.size]
@@ -3525,11 +3806,25 @@ private fun DrawScope.drawSim3DScene(
                         color = if (isCurLeg) Color(0xFFFFEA00) else snakeBaseCol,
                         start = Offset(pA.x, pA.y),
                         end = Offset(pB.x, pB.y),
-                        strokeWidth = if (isCurLeg) 3.0f else if (snakeActive) 2.1f else 1.3f,
+                        strokeWidth = if (isCurLeg) 3.2f else if (snakeActive || isCustomDraw) 2.2f else 1.3f,
                         cap = StrokeCap.Round
                     )
                 }
-                if (snakeActive && k == flight.s2SnakeWpIdx && pA != null) {
+                // Draw vertical ground drop pillars & vertex markers for editable Custom Loiter Points!
+                if (isCustomDraw && pA != null) {
+                    val pAGnd = project(Vec3(aPt.x, scaledGroundY(aGnd), aPt.z))
+                    val isSelCustom = customLoiterOffsets.isNotEmpty() && k == selectedLoiterPtIdx.coerceIn(0, customLoiterOffsets.lastIndex)
+                    val ptCol = when {
+                        snakeActive && k == flight.s2SnakeWpIdx -> Color(0xFFFFEA00)
+                        isSelCustom -> Color(0xFFFFAB40)
+                        else -> Color(0xFF69F0AE)
+                    }
+                    if (pAGnd != null) {
+                        drawLine(ptCol.copy(alpha = 0.55f), Offset(pAGnd.x, pAGnd.y), Offset(pA.x, pA.y), strokeWidth = 1.6f)
+                        drawCircle(ptCol.copy(alpha = 0.55f), radius = 3.2f, center = Offset(pAGnd.x, pAGnd.y))
+                    }
+                    drawCircle(ptCol, radius = if (isSelCustom || (snakeActive && k == flight.s2SnakeWpIdx)) 6.0f else 4.2f, center = Offset(pA.x, pA.y))
+                } else if (snakeActive && k == flight.s2SnakeWpIdx && pA != null) {
                     drawCircle(Color(0xFFFFEA00), radius = 5.0f, center = Offset(pA.x, pA.y))
                 }
             }
@@ -3542,11 +3837,14 @@ private fun DrawScope.drawSim3DScene(
             drawCircle(pillarColor, radius = if (isTarget) 8.5f else 6f, center = Offset(airP.x, airP.y))
         }
 
-        if (i + 1 < wps.size) {
-            val nextWp = wps[i + 1]
-            val nextAirP = project(scaledAirPos(nextWp.pos, nextWp.groundY))
-            if (airP != null && nextAirP != null) {
-                drawLine(Color(0xDD00E5FF), Offset(airP.x, airP.y), Offset(nextAirP.x, nextAirP.y), strokeWidth = 3.2f, cap = StrokeCap.Round)
+        if (!isMapLoiter) {
+            val nextNavIdx = ((i + 1) until wps.size).firstOrNull { wps[it].action != "S2_LOITER" }
+            if (nextNavIdx != null) {
+                val nextWp = wps[nextNavIdx]
+                val nextAirP = project(scaledAirPos(nextWp.pos, nextWp.groundY))
+                if (airP != null && nextAirP != null) {
+                    drawLine(Color(0xDD00E5FF), Offset(airP.x, airP.y), Offset(nextAirP.x, nextAirP.y), strokeWidth = 3.2f, cap = StrokeCap.Round)
+                }
             }
         }
     }

@@ -165,7 +165,7 @@ data class Waypoint(
     val lat: Double,
     val lon: Double,
     val alt_m: Int,
-    val action: String = "NAV" // "NAV" or "STAGE2_HANDOFF"
+    val action: String = "NAV" // "NAV", "STAGE2_HANDOFF", or "S2_LOITER"
 )
 
 data class MissionPayload(
