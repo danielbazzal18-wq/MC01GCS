@@ -3322,7 +3322,7 @@ internal fun decimateWatertightVertexCluster(
     val trueMaxExt = max(extX, max(extY, extZ)).coerceAtLeast(maxExt.coerceAtLeast(1e-4f))
 
     // Anisotropic grid levels: give thin axes at least 42% of primary grid resolution so airfoil skins stay 100% solid!
-    val gridLevels = intArrayOf(68, 52, 40, 30, 22, 16, 12)
+    val gridLevels = intArrayOf(96, 76, 60, 46, 34, 24, 16)
     var bestResult: List<MeshTri> = emptyList()
 
     for (gridN in gridLevels) {
@@ -3657,7 +3657,8 @@ private fun DrawScope.drawAirframeLab3D(
     tailMechFrame: TailMechanismFrame? = null
 ) {
     val refScale = max(mesh.halfSpanM, mesh.halfLenM).coerceAtLeast(0.12f)
-    val camDist = (refScale * 3.1f) / zoomScale.coerceIn(0.4f, 3.0f)
+    // Keep camera safely OUTSIDE the aircraft bounding sphere at every zoom level so wings & nose NEVER clip!
+    val camDist = refScale * 4.6f
     val yawR = Math.toRadians(orbitYawDeg.toDouble()).toFloat()
     val pitchR = Math.toRadians(orbitPitchDeg.toDouble()).toFloat()
 
@@ -3671,7 +3672,7 @@ private fun DrawScope.drawAirframeLab3D(
     val camRight = worldUp.cross(camFwd).normalized()
     val camUp = camFwd.cross(camRight).normalized()
 
-    val focal = min(size.width, size.height) * 1.15f
+    val focal = min(size.width, size.height) * 1.62f * zoomScale.coerceIn(0.42f, 3.2f)
     val cx = size.width * 0.5f
     val cy = size.height * 0.52f
 
@@ -3790,7 +3791,8 @@ private fun DrawScope.drawAirframeLab3D(
             showXRayShell && viewMode == LabViewMode.MODEL && isShellPart -> Color(0x4480DEEA)
             else -> shaded
         }
-        val depth = (pa.second + pb.second + pc.second) / 3f
+        val maxZTri = max(pa.second, max(pb.second, pc.second))
+        val depth = (pa.second + pb.second + pc.second) / 3f + maxZTri * 0.04f
         projectedTris.add(ProjectedTri(pa.first, pb.first, pc.first, depth, shaded, wireCol))
     }
 
@@ -3822,7 +3824,7 @@ private fun DrawScope.drawAirframeLab3D(
             close()
         }
         drawPath(path, color = pt.fill)
-        drawPath(path, color = pt.stroke, style = Stroke(width = if (showWireframe) 1.0f else 0.7f))
+        drawPath(path, color = pt.stroke, style = Stroke(width = if (showWireframe) 1.0f else 1.05f))
     }
 
     // 1a. Draw Live MC-01P90 Dual-Servo Fitting Rings, Rotating Horns, Articulated Pushrods & Carbon Torque Shafts!

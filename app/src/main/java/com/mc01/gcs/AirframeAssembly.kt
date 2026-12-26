@@ -625,7 +625,7 @@ private fun streamParseObjFromUri(context: Context, uri: Uri, baseName: String):
     }
 
     // NEVER stride-skip faces! If totalEstTris > 550,000, stream 100% of every triangle into StreamingVoxelClusterer!
-    val useStreamingCluster = totalEstTris > 550_000
+    val useStreamingCluster = totalEstTris > 750_000
     val streamGridN = when {
         totalEstTris > 2_000_000 -> 58
         totalEstTris > 1_100_000 -> 72
@@ -1018,7 +1018,7 @@ internal fun importAssemblyPartsFromUris(
     }
 
     // 3. Transform each part into aligned assembly mm, then center each part around its own local origin!
-    val totalDisplayBudget = 4800
+    val totalDisplayBudget = 9500
     val totalRawTrisAll = rawParts.sumOf { (it.second.size / 9).coerceAtLeast(1) }.coerceAtLeast(1)
     val builtParts = ArrayList<AssemblyPart>(rawParts.size)
     var totalLenEst = 500f
@@ -1067,7 +1067,7 @@ internal fun importAssemblyPartsFromUris(
         val pMaxExt = max(bnd[1] - bnd[0], max(bnd[3] - bnd[2], bnd[5] - bnd[4])).coerceAtLeast(1f)
         val partTrisCount = (localArr.size / 9).coerceAtLeast(1)
         val partShare = ((partTrisCount.toDouble() / totalRawTrisAll.toDouble()) * totalDisplayBudget).roundToInt()
-        val partBudget = partShare.coerceIn(220, 1450)
+        val partBudget = partShare.coerceIn(360, 2200)
         val dispTris = decimateWatertightVertexCluster(localArr, lxMin, lyMin, lzMin, pMaxExt, targetMaxTris = partBudget)
         val cleanName = name.substringBeforeLast(".")
         val role = guessPartRole(cleanName, pcx)
@@ -1592,7 +1592,7 @@ internal fun splitPartByConnectedIslands(part: AssemblyPart, maxParts: Int = 20)
         )
     }
 
-    val perPartBudget = (4400 / numBuckets.coerceIn(1, 18)).coerceIn(220, 1400)
+    val perPartBudget = (8200 / numBuckets.coerceIn(1, 18)).coerceIn(320, 2000)
     val result = ArrayList<AssemblyPart>(numBuckets)
     for (bIdx in 0 until numBuckets) {
         val wArr = bucketBuffers[bIdx].toTrimmedArray()

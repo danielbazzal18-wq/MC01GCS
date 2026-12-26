@@ -91,6 +91,108 @@ private data class CustomLoiterOffset(
     val altAglM: Float
 )
 
+private data class PredictiveTurnGuidance(
+    val aimPos: Vec3,
+    val shouldAdvance: Boolean,
+    val rollFeedForwardRad: Float,
+    val leadDistanceM: Float,
+    val isPreBanking: Boolean,
+    val leadTurnCenter: Vec3?
+)
+
+private fun computePredictiveTurnGuidance(
+    pos: Vec3,
+    prevPt: Vec3,
+    curPt: Vec3,
+    nextPt: Vec3?,
+    airspeedMs: Float,
+    maxBankRad: Float,
+    minCaptureM: Float,
+    isMultirotor: Boolean
+): PredictiveTurnGuidance {
+    val dxC = curPt.x - pos.x
+    val dzC = curPt.z - pos.z
+    val distC = hypot(dxC.toDouble(), dzC.toDouble()).toFloat()
+
+    if (isMultirotor || nextPt == null) {
+        return PredictiveTurnGuidance(
+            aimPos = curPt,
+            shouldAdvance = distC < minCaptureM,
+            rollFeedForwardRad = 0f,
+            leadDistanceM = minCaptureM,
+            isPreBanking = false,
+            leadTurnCenter = null
+        )
+    }
+
+    val inDx = curPt.x - prevPt.x
+    val inDz = curPt.z - prevPt.z
+    val inLen = hypot(inDx.toDouble(), inDz.toDouble()).toFloat().coerceAtLeast(1f)
+    val inHdg = atan2(inDx, inDz)
+
+    val outDx = nextPt.x - curPt.x
+    val outDz = nextPt.z - curPt.z
+    val outHdg = atan2(outDx, outDz)
+
+    // Signed corner turn angle (-PI..+PI)
+    val turnAng = wrapPi(outHdg - inHdg)
+    val absTurn = abs(turnAng)
+
+    // Real fixed-wing minimum turning radius at current airspeed & 82% of max bank (leaves elevon margin!)
+    val v = airspeedMs.coerceIn(10f, 55f)
+    val safeBank = (maxBankRad * 0.82f).coerceIn(0.32f, 0.72f)
+    val rTurn = ((v * v) / (9.81f * tan(safeBank))).coerceIn(22f, 160f)
+
+    // Geometric tangent lead distance before corner + elevon roll-in lead (0.42s)
+    val halfTurn = min(absTurn, Math.toRadians(125.0).toFloat()) * 0.5f
+    val rawLead = rTurn * tan(halfTurn) + v * 0.42f
+    val leadSwitch = rawLead.coerceIn(minCaptureM, min(inLen * 0.46f, 138f).coerceAtLeast(minCaptureM))
+    // Pre-deflection anticipation window: starts deflecting elevons ~1.25s BEFORE the tangent switch point!
+    val leadPre = leadSwitch + v * 1.25f
+
+    // Abeam passing check: if plane grazed past the corner perpendicular plane within turn radius, advance cleanly (zero circling!)
+    val alongRem = (dxC * inDx + dzC * inDz) / inLen
+    val passedAbeam = alongRem <= 4f && distC < max(minCaptureM * 1.5f, rTurn * 1.15f)
+    val shouldAdv = distC <= leadSwitch || passedAbeam
+
+    // Smooth S-curve predictive elevon roll feed-forward ahead of the corner
+    var rollFf = 0f
+    var preBanking = false
+    if (!shouldAdv && distC <= leadPre && absTurn > Math.toRadians(14.0).toFloat()) {
+        val u = ((leadPre - distC) / (leadPre - leadSwitch).coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val smoothU = u * u * (3f - 2f * u)
+        val signT = if (turnAng >= 0f) 1f else -1f
+        rollFf = signT * min(maxBankRad * 0.88f, absTurn * 0.58f) * smoothU
+        preBanking = smoothU > 0.08f
+    }
+
+    // L1 Cross-Track Carrot along inbound leg (prevPt -> curPt) so aircraft enters corner aligned on-track!
+    val l1Dist = (v * 2.3f).coerceIn(28f, 95f)
+    val aimPos = if (distC > l1Dist && inLen > 18f) {
+        val ux = inDx / inLen
+        val uz = inDz / inLen
+        val proj = ((pos.x - prevPt.x) * ux + (pos.z - prevPt.z) * uz).coerceIn(0f, inLen)
+        val carrotS = min(inLen, proj + l1Dist)
+        val frac = (carrotS / inLen).coerceIn(0f, 1f)
+        Vec3(
+            prevPt.x + ux * carrotS,
+            prevPt.y + (curPt.y - prevPt.y) * frac,
+            prevPt.z + uz * carrotS
+        )
+    } else {
+        curPt
+    }
+
+    return PredictiveTurnGuidance(
+        aimPos = aimPos,
+        shouldAdvance = shouldAdv,
+        rollFeedForwardRad = rollFf,
+        leadDistanceM = leadSwitch,
+        isPreBanking = preBanking,
+        leadTurnCenter = if (preBanking) curPt else null
+    )
+}
+
 private data class Vec3(val x: Float, val y: Float, val z: Float) {
     operator fun plus(o: Vec3) = Vec3(x + o.x, y + o.y, z + o.z)
     operator fun minus(o: Vec3) = Vec3(x - o.x, y - o.y, z - o.z)
@@ -167,6 +269,10 @@ private data class SimFlightState(
     val s2SnakeWaypoints: List<Vec3> = emptyList(),
     val s2SnakeWpIdx: Int = 0,
     val s2ApproachHdgRad: Float = 0f,
+    val isPreBankingTurn: Boolean = false,
+    val preBankSign: Int = 0,
+    val activeLeadDistM: Float = 0f,
+    val predictiveCarrotPos: Vec3? = null,
     val detectStage: SimDetectStage = SimDetectStage.STAGE1_NAV,
     val downS2Paused: Boolean = true,
     val frontSeesTarget: Boolean = false,
@@ -376,6 +482,7 @@ internal fun Sim3DTab(
     var simSpeed by remember { mutableFloatStateOf(1f) }
     var invertPitch by remember { mutableStateOf(false) }
     var invertRoll by remember { mutableStateOf(false) }
+    var turnAnticipationEnabled by remember { mutableStateOf(true) }
     var rightPanelTab by remember { mutableIntStateOf(1) } // 0 = Weather, 1 = Detect, 2 = Servos
 
     // Virtual Detection & Dual-Camera S2 Simulation Controls
@@ -665,6 +772,7 @@ internal fun Sim3DTab(
     val latestSimSpeed by rememberUpdatedState(simSpeed)
     val latestInvertPitch by rememberUpdatedState(invertPitch)
     val latestInvertRoll by rememberUpdatedState(invertRoll)
+    val latestTurnAnticipation by rememberUpdatedState(turnAnticipationEnabled)
     val latestFlapsEnabled by rememberUpdatedState(wingFlapsEnabled)
     val latestFlapPct by rememberUpdatedState(flapDeployPct)
     val latestWeather by rememberUpdatedState(weather)
@@ -1086,7 +1194,14 @@ internal fun Sim3DTab(
                 }
             }
 
-            // ---------- 3. Compute Active Guidance Target (Route vs Aligned Re-Approach vs Net Capture) ----------
+            // ---------- 3. Compute Active Guidance Target + Predictive Turn-Lead & Early Elevon Pre-Deflection ----------
+            var predictiveRollFfRad = 0f
+            var nextPreBanking = false
+            var nextPreBankSign = 0
+            var nextLeadDistM = 0f
+            var nextCarrotPos: Vec3? = null
+            var stage1PredictiveAdvance = false
+
             val steerTargetPos: Vec3 = when (nextStage) {
                 SimDetectStage.STAGE2_FRONT -> {
                     when (appCfg.approachMode) {
@@ -1153,14 +1268,46 @@ internal fun Sim3DTab(
                     }
                     if (nextSnakeWps.isNotEmpty()) {
                         var sIdx = nextSnakeIdx.coerceIn(0, nextSnakeWps.lastIndex)
+                        val prevSnakePt = nextSnakeWps[(sIdx - 1 + nextSnakeWps.size) % nextSnakeWps.size]
                         val curSnakePt = nextSnakeWps[sIdx]
-                        val distSnake = hypot((curSnakePt.x - cur.pos.x).toDouble(), (curSnakePt.z - cur.pos.z).toDouble()).toFloat()
-                        val snakeCaptureR = if (latestFrame.isMultirotor) 14f else 26f
-                        if (distSnake < snakeCaptureR) {
-                            sIdx = (sIdx + 1) % nextSnakeWps.size
-                            nextSnakeIdx = sIdx
+                        val nxtSnakePt = nextSnakeWps[(sIdx + 1) % nextSnakeWps.size]
+                        val snakeCaptureR = if (latestFrame.isMultirotor) 14f else 24f
+
+                        if (latestTurnAnticipation && !latestFrame.isMultirotor && nextSnakeWps.size >= 2) {
+                            val pred = computePredictiveTurnGuidance(
+                                pos = cur.pos,
+                                prevPt = prevSnakePt,
+                                curPt = curSnakePt,
+                                nextPt = nxtSnakePt,
+                                airspeedMs = cur.airspeedMs,
+                                maxBankRad = 0.72f,
+                                minCaptureM = snakeCaptureR,
+                                isMultirotor = false
+                            )
+                            nextLeadDistM = pred.leadDistanceM
+                            if (pred.shouldAdvance) {
+                                sIdx = (sIdx + 1) % nextSnakeWps.size
+                                nextSnakeIdx = sIdx
+                                nextSnakeWps[sIdx]
+                            } else {
+                                predictiveRollFfRad = pred.rollFeedForwardRad
+                                nextPreBanking = pred.isPreBanking
+                                nextPreBankSign = when {
+                                    pred.rollFeedForwardRad > 0.04f -> 1
+                                    pred.rollFeedForwardRad < -0.04f -> -1
+                                    else -> 0
+                                }
+                                nextCarrotPos = pred.aimPos
+                                pred.aimPos
+                            }
+                        } else {
+                            val distSnake = hypot((curSnakePt.x - cur.pos.x).toDouble(), (curSnakePt.z - cur.pos.z).toDouble()).toFloat()
+                            if (distSnake < snakeCaptureR) {
+                                sIdx = (sIdx + 1) % nextSnakeWps.size
+                                nextSnakeIdx = sIdx
+                            }
+                            nextSnakeWps[sIdx]
                         }
-                        nextSnakeWps[sIdx]
                     } else {
                         nextLoiterCenter ?: wpTarget.pos
                     }
@@ -1168,7 +1315,39 @@ internal fun Sim3DTab(
 
                 SimDetectStage.S2_TIMEOUT_RTL -> wps.first().pos
 
-                SimDetectStage.STAGE1_NAV, SimDetectStage.STALL_CRASH, SimDetectStage.NET_CAPTURED -> wpTarget.pos
+                SimDetectStage.STAGE1_NAV -> {
+                    if (latestTurnAnticipation && !latestFrame.isMultirotor) {
+                        val prevNavWp = ((targetIdx - 1) downTo 0).firstOrNull { wps[it].action != "S2_LOITER" }?.let { wps[it] } ?: wps.first()
+                        val nextNavIdxPreview = ((targetIdx + 1) until wps.size).firstOrNull { wps[it].action != "S2_LOITER" }
+                            ?: if (latestLoop) wps.indexOfFirst { it.action != "S2_LOITER" }.takeIf { it >= 0 && it != targetIdx } else null
+                        val nextNavWp = nextNavIdxPreview?.let { wps[it] }
+                        val pred = computePredictiveTurnGuidance(
+                            pos = cur.pos,
+                            prevPt = prevNavWp.pos,
+                            curPt = wpTarget.pos,
+                            nextPt = nextNavWp?.pos,
+                            airspeedMs = cur.airspeedMs,
+                            maxBankRad = 0.72f,
+                            minCaptureM = 24f,
+                            isMultirotor = false
+                        )
+                        nextLeadDistM = pred.leadDistanceM
+                        stage1PredictiveAdvance = pred.shouldAdvance
+                        predictiveRollFfRad = pred.rollFeedForwardRad
+                        nextPreBanking = pred.isPreBanking
+                        nextPreBankSign = when {
+                            pred.rollFeedForwardRad > 0.04f -> 1
+                            pred.rollFeedForwardRad < -0.04f -> -1
+                            else -> 0
+                        }
+                        nextCarrotPos = pred.aimPos
+                        pred.aimPos
+                    } else {
+                        wpTarget.pos
+                    }
+                }
+
+                SimDetectStage.STALL_CRASH, SimDetectStage.NET_CAPTURED -> wpTarget.pos
             }
 
             val dx = steerTargetPos.x - cur.pos.x
@@ -1378,8 +1557,9 @@ internal fun Sim3DTab(
                     latestAutoAdjust -> 1.55f
                     else -> 1.25f
                 }
-                val desiredRoll = (headingErr * rollGain + turbRoll).coerceIn(-maxBank, maxBank)
-                newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * 5.2f)
+                val desiredRoll = (headingErr * rollGain + predictiveRollFfRad + turbRoll).coerceIn(-maxBank, maxBank)
+                val rollRespRate = if (nextPreBanking) 6.4f else 5.2f
+                newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * rollRespRate)
                 val turnRate = ((9.81f * tan(newRoll)) / effAirspeed).coerceIn(-1.60f, 1.60f)
                 newHeading = wrapPi(cur.headingRad + turnRate * dt)
 
@@ -1469,7 +1649,7 @@ internal fun Sim3DTab(
             var nextTargetIdx = targetIdx
             val newDistWp = hypot((wpTarget.pos.x - nextX).toDouble(), (wpTarget.pos.z - nextZ).toDouble()).toFloat()
             val captureRadius = if (latestFrame.isMultirotor) 14f else 24f
-            if (!nextStallActive && nextStage == SimDetectStage.STAGE1_NAV && newDistWp < captureRadius) {
+            if (!nextStallActive && nextStage == SimDetectStage.STAGE1_NAV && (newDistWp < captureRadius || stage1PredictiveAdvance)) {
                 if (wpTarget.action == "STAGE2_HANDOFF") {
                     nextS2HandoffReached = true
                     nextLoiterCenter = Vec3(wpTarget.pos.x, wpTarget.groundY + handoffAltF, wpTarget.pos.z)
@@ -1586,7 +1766,8 @@ internal fun Sim3DTab(
 
             // Servo PWM mixing (reflects visual tracking turns + turbulence damping live!)
             val pNorm = (newPitch / 0.35f).coerceIn(-1f, 1f) * if (latestInvertPitch) -1f else 1f
-            val rNorm = (newRoll / 0.72f).coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
+            val elevonRollCmd = (newRoll + predictiveRollFfRad * 0.55f) / 0.72f
+            val rNorm = elevonRollCmd.coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
             val yNorm = (headingErr / 1.2f).coerceIn(-1f, 1f)
             val flapDelta = if (latestFlapsEnabled) (latestFlapPct / 100f * 400f).roundToInt() else 0
 
@@ -1656,6 +1837,10 @@ internal fun Sim3DTab(
                 s2SnakeWaypoints = nextSnakeWps,
                 s2SnakeWpIdx = nextSnakeIdx,
                 s2ApproachHdgRad = nextApproachHdg,
+                isPreBankingTurn = nextPreBanking,
+                preBankSign = nextPreBankSign,
+                activeLeadDistM = nextLeadDistM,
+                predictiveCarrotPos = nextCarrotPos,
                 detectStage = nextStage,
                 downS2Paused = nextDownPaused,
                 frontSeesTarget = frontSees,
@@ -1968,6 +2153,7 @@ internal fun Sim3DTab(
                                     val alertTag = when {
                                         flight.isStallWarning -> "STALL! "
                                         flight.isOverGWarning -> "OVER-G! "
+                                        flight.isPreBankingTurn -> if (flight.preBankSign >= 0) "PRE-BANK R (LEAD ${flight.activeLeadDistM.roundToInt()}m) | " else "PRE-BANK L (LEAD ${flight.activeLeadDistM.roundToInt()}m) | "
                                         else -> ""
                                     }
                                     val thrTag = if (flight.motorCutActive) "CUT" else "${flight.liveThrottlePct}%"
@@ -2979,6 +3165,12 @@ internal fun Sim3DTab(
                                     modifier = Modifier.height(28.dp)
                                 )
                                 FilterChip(
+                                    selected = turnAnticipationEnabled,
+                                    onClick = { turnAnticipationEnabled = !turnAnticipationEnabled },
+                                    label = { Text("Turn Lead", fontSize = 10.sp) },
+                                    modifier = Modifier.height(28.dp)
+                                )
+                                FilterChip(
                                     selected = loopRoute,
                                     onClick = { loopRoute = !loopRoute },
                                     label = { Text("Loop", fontSize = 10.sp) },
@@ -3846,6 +4038,18 @@ private fun DrawScope.drawSim3DScene(
                     drawLine(Color(0xDD00E5FF), Offset(airP.x, airP.y), Offset(nextAirP.x, nextAirP.y), strokeWidth = 3.2f, cap = StrokeCap.Round)
                 }
             }
+        }
+    }
+
+    // 5b. Draw Predictive Turn-Lead Carrot & Pre-Bank Cue when deflecting early for an upcoming corner
+    flight.predictiveCarrotPos?.let { carrot ->
+        val cGnd = grid?.let { sampleGridHeight(it, carrot.x, carrot.z) } ?: planeGround
+        val carrotP = project(scaledAirPos(carrot, cGnd))
+        val acP = project(planeVisPos)
+        if (carrotP != null && acP != null) {
+            val leadCol = if (flight.isPreBankingTurn) Color(0xEEFFAB40) else Color(0x664DD0E1)
+            drawLine(leadCol, Offset(acP.x, acP.y), Offset(carrotP.x, carrotP.y), strokeWidth = if (flight.isPreBankingTurn) 2.2f else 1.2f, cap = StrokeCap.Round)
+            drawCircle(leadCol, radius = if (flight.isPreBankingTurn) 5.5f else 3.5f, center = Offset(carrotP.x, carrotP.y))
         }
     }
 
