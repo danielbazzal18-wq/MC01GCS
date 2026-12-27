@@ -3056,7 +3056,7 @@ internal fun Sim3DTab(
                         }
                     }
 
-                    else -> {
+                    2 -> {
                         // Servos, Bench Output & Flight Tuning View
                         Column(
                             modifier = Modifier
@@ -3273,7 +3273,7 @@ internal fun Sim3DTab(
                         }
                     }
 
-                    3 -> {
+                    else -> {
                         // v6.1 Autonomous FC Copilot Algorithm, Fault Injection & Battery Flight-Time Tab
                         Column(
                             modifier = Modifier
