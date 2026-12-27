@@ -57,6 +57,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import com.mc01.gcs.api.*
+import com.mc01.gcs.v61.*
+import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.osmdroid.config.Configuration
@@ -117,6 +119,11 @@ private const val KEY_AF_SWEEP_DEG = "af_sweep_deg"
 private const val KEY_AF_CG_PCT = "af_cg_pct"
 private const val KEY_AF_MATERIAL = "af_material"
 private const val KEY_AF_SPAR = "af_spar"
+private const val KEY_BATT_MAH = "batt_capacity_mah"
+private const val KEY_BATT_CELLS = "batt_cells"
+private const val KEY_BATT_CHEM = "batt_chemistry"
+private const val KEY_BATT_CRUISE_A = "batt_cruise_current_a"
+private const val KEY_BATT_USABLE_FRAC = "batt_usable_fraction"
 
 private enum class MapLayerMode(val label: String) {
     SATELLITE("SAT"),
@@ -333,6 +340,38 @@ private fun GroundStationApp(
     var flightWeather by remember { mutableStateOf(FlightWeather()) }
     var showWeatherDialog by remember { mutableStateOf(false) }
 
+    // v6.1 Battery Capacity, Flight-Time & Autonomous Copilot Fused Telemetry
+    var batteryProfile by remember {
+        mutableStateOf(
+            BatteryProfile(
+                capacityMah = prefs.getFloat(KEY_BATT_MAH, 4000f).toDouble().coerceIn(500.0, 50000.0),
+                cells = prefs.getInt(KEY_BATT_CELLS, 4).coerceIn(2, 12),
+                chemistry = BatteryChemistry.fromString(prefs.getString(KEY_BATT_CHEM, "LIION")),
+                usableFraction = prefs.getFloat(KEY_BATT_USABLE_FRAC, 0.80f).toDouble().coerceIn(0.50, 0.95),
+                cruiseCurrentA = prefs.getFloat(KEY_BATT_CRUISE_A, 8.0f).toDouble().coerceIn(2.0, 80.0),
+                cruiseSpeedMs = frameType.baseCruiseMs,
+                airframeMassKg = (airframeSpec.weightGrams / 1000.0).coerceIn(0.2, 25.0)
+            )
+        )
+    }
+    var showBatteryDialog by remember { mutableStateOf(false) }
+    var fusedCopilot by remember { mutableStateOf(FusedCopilotSnapshot()) }
+
+    val effectiveBatteryProfile = remember(batteryProfile, airframeSpec.weightGrams, frameType, testedAirframe) {
+        batteryProfile.copy(
+            airframeMassKg = (airframeSpec.weightGrams / 1000.0).coerceIn(0.2, 25.0),
+            cruiseSpeedMs = testedAirframe?.recommendedCruiseMs ?: frameType.baseCruiseMs
+        )
+    }
+
+    val preflightEndurance = remember(effectiveBatteryProfile, waypoints, approachConfig) {
+        val est = FlightTimeEstimator(effectiveBatteryProfile)
+        val s1Pts = waypoints.filter { it.action == "NAV" }.map { MissionPoint(it.lat, it.lon, it.alt_m.toDouble()) }
+        val s2Pt = waypoints.firstOrNull { it.action == "STAGE2_HANDOFF" }?.let { MissionPoint(it.lat, it.lon, it.alt_m.toDouble()) }
+        val loPts = waypoints.filter { it.action == "S2_LOITER" }.map { MissionPoint(it.lat, it.lon, it.alt_m.toDouble()) }
+        est.estimatePreflight(stage1Wps = s1Pts, s2Wp = s2Pt, loiterPts = loPts, loiterRepeats = 3)
+    }
+
     val weatherAdjustments = remember(flightWeather, waypoints, frameType, weatherAutoAdjust) {
         computeWeatherAdjustments(
             weather = flightWeather,
@@ -515,6 +554,51 @@ private fun GroundStationApp(
         refreshTrackWeather()
     }
 
+    fun updateBatteryProfile(next: BatteryProfile, syncToPi: Boolean = true) {
+        batteryProfile = next
+        prefs.edit()
+            .putFloat(KEY_BATT_MAH, next.capacityMah.toFloat())
+            .putInt(KEY_BATT_CELLS, next.cells)
+            .putString(KEY_BATT_CHEM, next.chemistry.name)
+            .putFloat(KEY_BATT_CRUISE_A, next.cruiseCurrentA.toFloat())
+            .putFloat(KEY_BATT_USABLE_FRAC, next.usableFraction.toFloat())
+            .apply()
+        if (syncToPi) {
+            apiClient.postBatteryConfig(next.toJson().toString()) { ok, body ->
+                postStatus(
+                    if (ok) "Battery synced to Pi (${next.capacityMah.toInt()}mAh ${next.cells}S ${next.chemistry.name})"
+                    else "Battery saved locally (Pi offline: $body)"
+                )
+            }
+        }
+    }
+
+    // Poll Pi /health every 2s when connected to display live v6.1 Fused Nav, EKF3 & Flight-Time
+    LaunchedEffect(linkState, apiClient) {
+        while (linkState == LinkState.CONNECTED) {
+            apiClient.getHealth { ok, body ->
+                if (ok) {
+                    val snap = FusedCopilotSnapshot.fromHealthJson(body)
+                    if (snap.hasLivePiData) {
+                        mainHandler.post { fusedCopilot = snap }
+                    }
+                }
+            }
+            delay(2000L)
+        }
+    }
+
+    if (showBatteryDialog) {
+        BatteryConfigDialog(
+            initial = effectiveBatteryProfile,
+            onDismiss = { showBatteryDialog = false },
+            onSave = { updated ->
+                showBatteryDialog = false
+                updateBatteryProfile(updated, syncToPi = true)
+            }
+        )
+    }
+
     // Weather Manual Override / Calibration Dialog (accessible from Top Bar, HUD, or 3D Sim)
     if (showWeatherDialog) {
         WeatherOverrideDialog(
@@ -548,6 +632,10 @@ private fun GroundStationApp(
                 telemetry = telemetry,
                 weather = flightWeather,
                 weatherAdjustments = weatherAdjustments,
+                batteryProfile = effectiveBatteryProfile,
+                preflightEndurance = preflightEndurance,
+                fusedCopilot = fusedCopilot,
+                onOpenBattery = { showBatteryDialog = true },
                 onOpenWeather = { showWeatherDialog = true },
                 onStopAll = {
                     apiClient.stopTests { ok, body ->
@@ -628,6 +716,11 @@ private fun GroundStationApp(
                         onRefreshWeather = ::refreshTrackWeather,
                         onOpenWeatherOverride = { showWeatherDialog = true },
                         onPushWeatherToComputer = ::pushWeatherToComputer,
+                        batteryProfile = effectiveBatteryProfile,
+                        preflightEndurance = preflightEndurance,
+                        fusedCopilot = fusedCopilot,
+                        onOpenBatteryConfig = { showBatteryDialog = true },
+                        onSyncBatteryToPi = { updateBatteryProfile(effectiveBatteryProfile, syncToPi = true) },
                         onConnect = { reconnect(activeHost, linkProfile) },
                         onDisconnect = {
                             apiClient.disconnectTelemetry()
@@ -665,6 +758,9 @@ private fun GroundStationApp(
                         onOfflineDemLoaded = ::activateDemFile,
                         initialCenter = lastMapCenter,
                         initialZoom = lastMapZoom,
+                        batteryProfile = effectiveBatteryProfile,
+                        preflightEndurance = preflightEndurance,
+                        onOpenBatteryConfig = { showBatteryDialog = true },
                         onViewportSaved = { center, zoom ->
                             lastMapCenter = center
                             lastMapZoom = zoom
@@ -720,6 +816,9 @@ private fun GroundStationApp(
                         onPushWeatherToComputer = ::pushWeatherToComputer,
                         approachConfig = approachConfig,
                         onApproachConfigChange = ::updateApproachConfig,
+                        batteryProfile = effectiveBatteryProfile,
+                        preflightEndurance = preflightEndurance,
+                        onOpenBatteryConfig = { showBatteryDialog = true },
                         testedAirframe = testedAirframe,
                         onUpdateMotorThrust = { newThrustG ->
                             val clamped = newThrustG.coerceIn(100, 40000)
@@ -752,6 +851,8 @@ private fun GroundStationApp(
                         aircraftName = aircraftName,
                         weather = flightWeather,
                         approachConfig = approachConfig,
+                        batteryProfile = effectiveBatteryProfile,
+                        onOpenBatteryConfig = { showBatteryDialog = true },
                         airframeSpec = airframeSpec,
                         onAirframeSpecChange = ::updateAirframeSpec,
                         cadLabState = cadLabState,
@@ -803,6 +904,10 @@ private fun TopStatusBar(
     telemetry: TelemetryPacket,
     weather: FlightWeather,
     weatherAdjustments: WeatherAdjustmentPayload,
+    batteryProfile: BatteryProfile,
+    preflightEndurance: PreflightEndurance,
+    fusedCopilot: FusedCopilotSnapshot,
+    onOpenBattery: () -> Unit,
     onOpenWeather: () -> Unit,
     onStopAll: () -> Unit,
     modifier: Modifier = Modifier
@@ -864,6 +969,39 @@ private fun TopStatusBar(
             Text(comp.stage, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, color = Color(0xFFB3E5FC))
 
             Spacer(modifier = Modifier.weight(1f))
+
+            // Interactive Battery Flight-Time & EKF3 Pill (tap to configure battery capacity)
+            val estMinShow = if (fusedCopilot.hasLivePiData && fusedCopilot.estRemainingMin > 0.0) {
+                fusedCopilot.estRemainingMin
+            } else {
+                preflightEndurance.estTotalFlightMin
+            }
+            val battBorder = when (preflightEndurance.verdict) {
+                "INSUFFICIENT_BATTERY" -> Color(0xCCEF5350)
+                "TIGHT_MARGIN" -> Color(0xCCFFCA28)
+                else -> Color(0x9900E676)
+            }
+            Surface(
+                color = Color(0xB30F2942),
+                shape = RoundedCornerShape(8.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, battBorder),
+                modifier = Modifier.clickable { onOpenBattery() }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Default.BatteryChargingFull, contentDescription = "Battery", tint = Color(0xFF69F0AE), modifier = Modifier.size(13.dp))
+                    Text(
+                        text = "${fmt(estMinShow, 1)}m • ${batteryProfile.capacityMah.toInt()}mAh • SRC${fusedCopilot.activeEkfSrc}",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFE1F5FE),
+                        maxLines = 1
+                    )
+                }
+            }
 
             // Interactive Live Weather Pill (tap from any tab to inspect/override weather)
             Surface(
@@ -1031,6 +1169,11 @@ private fun HudTab(
     onRefreshWeather: () -> Unit,
     onOpenWeatherOverride: () -> Unit,
     onPushWeatherToComputer: () -> Unit,
+    batteryProfile: BatteryProfile,
+    preflightEndurance: PreflightEndurance,
+    fusedCopilot: FusedCopilotSnapshot,
+    onOpenBatteryConfig: () -> Unit,
+    onSyncBatteryToPi: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -1190,6 +1333,75 @@ private fun HudTab(
             }
         }
 
+        // v6.1 Autonomous Copilot (Fused Optical Flow + ORB) & Battery Flight-Time Card
+        Card(
+            colors = glassCardColors(),
+            border = GlassCardBorder,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, tint = Color(0xFF69F0AE), modifier = Modifier.size(18.dp))
+                    Text("Battery Flight-Time & Autonomous Copilot (v6.1)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = if (fusedCopilot.gpsSpoofSuspected) "GPS SPOOF!" else preflightEndurance.verdict,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = when {
+                            fusedCopilot.gpsSpoofSuspected || preflightEndurance.verdict == "INSUFFICIENT_BATTERY" -> Color(0xFFFF5252)
+                            preflightEndurance.verdict == "TIGHT_MARGIN" -> Color(0xFFFFCA28)
+                            else -> Color(0xFF69F0AE)
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        MetricRow("Pack", "${batteryProfile.capacityMah.toInt()} mAh • ${batteryProfile.cells}S ${batteryProfile.chemistry.name} (${fmt(preflightEndurance.usableWh, 1)} Wh usable)")
+                        MetricRow("Est. Flight Time / Range", "${fmt(preflightEndurance.estTotalFlightMin, 1)} min • ${fmt(preflightEndurance.estMaxRangeKm, 1)} km")
+                        MetricRow(
+                            "Mission Time / Margin",
+                            if (preflightEndurance.missionEstMin > 0.0) {
+                                "${fmt(preflightEndurance.missionEstMin, 1)} min (Margin ${fmt(preflightEndurance.missionMarginMin, 1)} min)"
+                            } else {
+                                "Add WPs on Map to check margin"
+                            }
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        MetricRow("EKF3 Source", "SRC${fusedCopilot.activeEkfSrc} (${fusedCopilot.ekfSwitchReason})")
+                        MetricRow("Fused Vision (S1)", "${fusedCopilot.navMode} • FLW ${fusedCopilot.flowInliers}pt • ORB ${fusedCopilot.orbKeypoints}kp")
+                        MetricRow("Map Lock / Drift", "${if (fusedCopilot.orbMapLocked) "LOCKED (${fusedCopilot.orbMapInliers}in)" else "COASTING"} • ±${fmt(fusedCopilot.posStdM, 1)}m")
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenBatteryConfig,
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) {
+                        Text("Configure Battery Capacity", fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = onSyncBatteryToPi,
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) {
+                        Text("Sync Battery to Pi", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
         // Telemetry Cards (Flight Controller & Onboard Computer)
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1273,6 +1485,9 @@ private fun MapTab(
     onOfflineDemLoaded: (File) -> Unit,
     initialCenter: GeoPoint,
     initialZoom: Double,
+    batteryProfile: BatteryProfile,
+    preflightEndurance: PreflightEndurance,
+    onOpenBatteryConfig: () -> Unit,
     onViewportSaved: (GeoPoint, Double) -> Unit,
     onStatus: (String) -> Unit
 ) {
@@ -2016,6 +2231,35 @@ private fun MapTab(
                             }
                         }
 
+                        // v6.1 Pre-flight Battery Endurance & Unified FC Copilot Sync Summary
+                        val mapEndColor = when (preflightEndurance.verdict) {
+                            "INSUFFICIENT_BATTERY" -> Color(0xFFFF5252)
+                            "TIGHT_MARGIN" -> Color(0xFFFFCA28)
+                            else -> Color(0xFF69F0AE)
+                        }
+                        Surface(
+                            color = Color(0x990A1C30),
+                            shape = RoundedCornerShape(6.dp),
+                            border = GlassCardBorder,
+                            modifier = Modifier.fillMaxWidth().clickable { onOpenBatteryConfig() }
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                                Text(
+                                    text = "Batt ${batteryProfile.capacityMah.toInt()}mAh (${fmt(preflightEndurance.estTotalFlightMin, 1)}m) • Route ${fmt(preflightEndurance.missionEstMin, 1)}m [${preflightEndurance.verdict}]",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = mapEndColor,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "FC Copilot Sync: TO → S1 → S2 → LOITER (3x DO_JUMP) → NAV_LAND",
+                                    fontSize = 9.sp,
+                                    color = Color(0xFF80DEEA),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = {
@@ -2056,7 +2300,31 @@ private fun MapTab(
                                         weather_adjustments = weatherAdjustments
                                     )
                                     apiClient.postMission(payload) { ok, body ->
-                                        onStatus(if (ok) "Mission + weather uploaded (${waypoints.size} WPs)" else "Upload error: $body")
+                                        if (ok && syncToFc) {
+                                            val s1List = waypoints.filter { it.action == "NAV" }.map {
+                                                mapOf<String, Any>("lat" to it.lat, "lon" to it.lon, "alt" to it.alt_m.toDouble())
+                                            }
+                                            val s2Map = waypoints.firstOrNull { it.action == "STAGE2_HANDOFF" }?.let {
+                                                mapOf<String, Any>("lat" to it.lat, "lon" to it.lon, "alt" to it.alt_m.toDouble())
+                                            }
+                                            val loList = waypoints.filter { it.action == "S2_LOITER" }.map {
+                                                mapOf<String, Any>("lat" to it.lat, "lon" to it.lon, "alt" to it.alt_m.toDouble())
+                                            }
+                                            apiClient.postCopilotMissionSync(
+                                                stage1Wps = s1List,
+                                                s2Wp = s2Map,
+                                                loiterPts = loList,
+                                                loiterJumpRepeats = 3,
+                                                fallbackMode = "NAV_LAND"
+                                            ) { cOk, _ ->
+                                                onStatus(
+                                                    if (cOk) "Unified FC Copilot mission synced (${waypoints.size} WPs • Est ${fmt(preflightEndurance.missionEstMin, 1)}m / ${fmt(preflightEndurance.estTotalFlightMin, 1)}m)"
+                                                    else "Mission uploaded (${waypoints.size} WPs; FC Copilot sync offline)"
+                                                )
+                                            }
+                                        } else {
+                                            onStatus(if (ok) "Mission + weather uploaded (${waypoints.size} WPs)" else "Upload error: $body")
+                                        }
                                     }
                                 },
                                 enabled = waypoints.isNotEmpty(),

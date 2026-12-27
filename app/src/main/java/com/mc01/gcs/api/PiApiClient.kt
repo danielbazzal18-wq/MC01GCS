@@ -218,6 +218,35 @@ class ComputerApiClient(private var host: String = "192.168.4.1:8000") {
         enqueue(req, onResult)
     }
 
+    fun getHealth(onResult: (Boolean, String) -> Unit) {
+        val req = Request.Builder().url("${baseUrl()}/health").get().build()
+        enqueue(req, onResult)
+    }
+
+    fun postBatteryConfig(profileJson: String, onResult: (Boolean, String) -> Unit) {
+        val body = profileJson.toRequestBody(jsonType)
+        val req = Request.Builder().url("${baseUrl()}/battery/config").post(body).build()
+        enqueue(req, onResult)
+    }
+
+    fun postCopilotMissionSync(
+        stage1Wps: List<Map<String, Any>>,
+        s2Wp: Map<String, Any>?,
+        loiterPts: List<Map<String, Any>>,
+        loiterJumpRepeats: Int = 3,
+        fallbackMode: String = "NAV_LAND",
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val payload = linkedMapOf<String, Any?>(
+            "stage1_wps" to stage1Wps,
+            "s2_wp" to s2Wp,
+            "loiter_pts" to loiterPts,
+            "loiter_jump_repeats" to loiterJumpRepeats,
+            "fallback_mode" to fallbackMode
+        )
+        postJson("/copilot/sync_mission", payload, onResult)
+    }
+
     private fun postJson(path: String, payload: Any, onResult: (Boolean, String) -> Unit) {
         val body = gson.toJson(payload).toRequestBody(jsonType)
         val req = Request.Builder().url("${baseUrl()}$path").post(body).build()

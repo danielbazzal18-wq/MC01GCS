@@ -51,6 +51,7 @@ import com.mc01.gcs.api.TelemetryPacket
 import com.mc01.gcs.api.VisionConfig
 import com.mc01.gcs.api.Waypoint
 import com.mc01.gcs.api.WeatherAdjustmentPayload
+import com.mc01.gcs.v61.*
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.*
@@ -462,6 +463,9 @@ internal fun Sim3DTab(
     onPushWeatherToComputer: () -> Unit,
     approachConfig: ApproachConfig,
     onApproachConfigChange: (ApproachConfig) -> Unit,
+    batteryProfile: BatteryProfile,
+    preflightEndurance: PreflightEndurance,
+    onOpenBatteryConfig: () -> Unit,
     testedAirframe: TestedAirframeProfile?,
     onUpdateMotorThrust: (Int) -> Unit,
     onClearTestedAirframe: () -> Unit,
@@ -532,6 +536,41 @@ internal fun Sim3DTab(
     var terrainGrid by remember { mutableStateOf<TerrainGrid?>(null) }
     var satTextureBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var flight by remember { mutableStateOf(SimFlightState()) }
+
+    // v6.1 3D Sim Battery Flight-Time & Autonomous FC Copilot Engine (RC-less / Pitot-less)
+    val simBatteryEstimator = remember { FlightTimeEstimator(batteryProfile) }
+    val simCopilotController = remember { CopilotFcController(PitotlessEnvelope()) }
+    var simBatteryState by remember { mutableStateOf(simBatteryEstimator.currentSimState()) }
+    var copilotState by remember { mutableStateOf(simCopilotController.state) }
+    var simUnifiedItems by remember { mutableStateOf<List<CopilotMissionItem>>(emptyList()) }
+    var faultPiAlive by remember { mutableStateOf(true) }
+    var faultGpsSpoofed by remember { mutableStateOf(false) }
+    var faultVisionValid by remember { mutableStateOf(true) }
+
+    LaunchedEffect(batteryProfile) {
+        simBatteryEstimator.profile = batteryProfile
+        if (!isPlaying) {
+            simBatteryState = simBatteryEstimator.resetSim(1.0)
+        }
+    }
+
+    LaunchedEffect(waypoints, approachConfig) {
+        val s1Pts = waypoints.filter { it.action == "NAV" }.map { MissionPoint(it.lat, it.lon, it.alt_m.toDouble()) }
+        val s2Pt = waypoints.firstOrNull { it.action == "STAGE2_HANDOFF" }?.let { MissionPoint(it.lat, it.lon, it.alt_m.toDouble()) }
+        val loPts = waypoints.filter { it.action == "S2_LOITER" }.map { MissionPoint(it.lat, it.lon, it.alt_m.toDouble()) }
+        val (uItems, uMap) = CopilotMissionBuilder.buildUnifiedMission(
+            stage1Wps = s1Pts,
+            s2Wp = s2Pt,
+            loiterPts = loPts,
+            handoffAltM = approachConfig.handoffAltM.toDouble(),
+            captureAltM = approachConfig.captureAltM,
+            loiterJumpRepeats = 3,
+            fallbackRtl = false,
+            includeAutoTakeoff = true
+        )
+        simUnifiedItems = uItems
+        copilotState = simCopilotController.loadMission(uItems, uMap, loiterRepeats = 3)
+    }
 
     val satPaint = remember(satTextureBitmap) {
         val bmp = satTextureBitmap ?: return@remember null
@@ -604,6 +643,11 @@ internal fun Sim3DTab(
             ch5Pwm = 1500,
             trail = listOf(start.pos)
         )
+        simBatteryEstimator.profile = batteryProfile
+        simBatteryState = simBatteryEstimator.resetSim(1.0)
+        faultPiAlive = true
+        faultGpsSpoofed = false
+        faultVisionValid = true
     }
 
     fun spawnVirtualTargetRelative(aheadM: Float, rightM: Float, presetLabel: String) {
@@ -786,6 +830,9 @@ internal fun Sim3DTab(
     val latestApproach by rememberUpdatedState(approachConfig)
     val latestTested by rememberUpdatedState(testedAirframe)
     val latestLiveServo by rememberUpdatedState(liveServoEnabled && propRemovedConfirmed && !telemetry.fc.armed)
+    val latestFaultPiAlive by rememberUpdatedState(faultPiAlive)
+    val latestFaultGpsSpoof by rememberUpdatedState(faultGpsSpoofed)
+    val latestFaultVisionValid by rememberUpdatedState(faultVisionValid)
 
     LaunchedEffect(isPlaying) {
         if (!isPlaying) return@LaunchedEffect
@@ -1878,6 +1925,34 @@ internal fun Sim3DTab(
                 trail = nextTrail
             )
 
+            // v6.1 Step Matching FC Copilot Algorithm + Dynamic 3D Sim Battery Energy Drain
+            val simCopilotNext = simCopilotController.step(
+                dtSec = dt.toDouble(),
+                missionSeq = nextTargetIdx,
+                groundSpeedMs = actualGroundSpeed.toDouble(),
+                turnAngleDeg = 60.0,
+                piAlive = latestFaultPiAlive,
+                orbMapLocked = latestFaultVisionValid && aglM >= 15f,
+                visionValid = latestFaultVisionValid,
+                gpsHealthy = !latestFaultGpsSpoof,
+                gpsSpoofed = latestFaultGpsSpoof,
+                netLocked = (nextStage == SimDetectStage.STAGE2_FRONT || nextStage == SimDetectStage.DOWN_REAPPROACH) && latestFaultPiAlive && latestFaultVisionValid,
+                distToNetM = distToVTgt.toDouble(),
+                lowBattRtl = simBatteryState.lowBattRtl,
+                simMotorCut = nextMotorCut
+            )
+            copilotState = simCopilotNext
+            simBatteryState = simBatteryEstimator.stepSim(
+                dtSec = dt.toDouble(),
+                throttlePct = if (liveThrottlePct > 0) liveThrottlePct.toDouble() else simCopilotNext.commandedThrottlePct,
+                pitchDeg = Math.toDegrees(newPitch.toDouble()),
+                rollDeg = Math.toDegrees(newRoll.toDouble()),
+                speedMs = actualGroundSpeed.toDouble(),
+                stage = nextStage.name,
+                motorCut = nextMotorCut,
+                measuredPropWatts = if (livePowerW > 1f) livePowerW.toDouble() else null
+            )
+
             // Stream throttled servo commands (~6.5 Hz) to Computer if bench mirroring is active
             if (latestLiveServo) {
                 val now = System.currentTimeMillis()
@@ -2165,6 +2240,18 @@ internal fun Sim3DTab(
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
+                                val battHudColor = when {
+                                    simBatteryState.lowBattRtl || copilotState.watchdogTripped -> Color(0xFFFF5252)
+                                    simBatteryState.socPct < 35.0 -> Color(0xFFFFCA28)
+                                    else -> Color(0xFF69F0AE)
+                                }
+                                Text(
+                                    text = "BATT ${fmt(simBatteryState.estRemainingMin, 1)}m (${simBatteryState.socPct.roundToInt()}% • ${fmt(simBatteryState.vbat, 1)}V ${fmt(simBatteryState.amps, 1)}A) | " +
+                                        "FC ${copilotState.fcMode.name} SRC${copilotState.ekfSource.id}",
+                                    color = battHudColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -2347,19 +2434,25 @@ internal fun Sim3DTab(
                     FilterChip(
                         selected = rightPanelTab == 0,
                         onClick = { rightPanelTab = 0 },
-                        label = { Text("Wx", fontSize = 10.sp) },
+                        label = { Text("Wx", fontSize = 9.sp) },
                         modifier = Modifier.height(28.dp)
                     )
                     FilterChip(
                         selected = rightPanelTab == 1,
                         onClick = { rightPanelTab = 1 },
-                        label = { Text("Detect", fontSize = 10.sp) },
+                        label = { Text("Det", fontSize = 9.sp) },
                         modifier = Modifier.height(28.dp)
                     )
                     FilterChip(
                         selected = rightPanelTab == 2,
                         onClick = { rightPanelTab = 2 },
-                        label = { Text("Servos", fontSize = 10.sp) },
+                        label = { Text("Srv", fontSize = 9.sp) },
+                        modifier = Modifier.height(28.dp)
+                    )
+                    FilterChip(
+                        selected = rightPanelTab == 3,
+                        onClick = { rightPanelTab = 3 },
+                        label = { Text("Copilot", fontSize = 9.sp) },
                         modifier = Modifier.height(28.dp)
                     )
                 }
@@ -3176,6 +3269,105 @@ internal fun Sim3DTab(
                                     label = { Text("Loop", fontSize = 10.sp) },
                                     modifier = Modifier.height(28.dp)
                                 )
+                            }
+                        }
+                    }
+
+                    3 -> {
+                        // v6.1 Autonomous FC Copilot Algorithm, Fault Injection & Battery Flight-Time Tab
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Sim3DCopilotAndBatteryHud(
+                                copilotState = copilotState,
+                                simBattery = simBatteryState,
+                                profile = batteryProfile,
+                                preflight = preflightEndurance,
+                                onTogglePiAlive = {
+                                    faultPiAlive = !faultPiAlive
+                                    onStatus(
+                                        if (!faultPiAlive) "Fault Injected: Pi 5 OFFLINE (Lua Watchdog triggers in 3.5s)"
+                                        else "Pi 5 Companion RESTORED (resuming optical supervision)"
+                                    )
+                                },
+                                onToggleGpsSpoof = {
+                                    faultGpsSpoofed = !faultGpsSpoofed
+                                    onStatus(
+                                        if (faultGpsSpoofed) "Fault Injected: GPS SPOOFED (forcing EKF3 SRC2 Vision guard)"
+                                        else "GPS Spoof cleared"
+                                    )
+                                },
+                                onToggleVisionValid = {
+                                    faultVisionValid = !faultVisionValid
+                                    onStatus(
+                                        if (!faultVisionValid) "Fault Injected: Down/Front Camera DROPOUT"
+                                        else "Vision stream restored"
+                                    )
+                                },
+                                onConfigureBattery = onOpenBatteryConfig,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            OutlinedButton(
+                                onClick = {
+                                    simBatteryState = simBatteryEstimator.resetSim(1.0)
+                                    faultPiAlive = true
+                                    faultGpsSpoofed = false
+                                    faultVisionValid = true
+                                    onStatus("Reset 3D Sim battery to 100% & cleared faults")
+                                },
+                                modifier = Modifier.fillMaxWidth().height(30.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Reset Pack 100% & Clear Faults", fontSize = 10.sp)
+                            }
+
+                            Surface(
+                                color = Color(0x990A1C30),
+                                shape = RoundedCornerShape(8.dp),
+                                border = GlassCardBorder,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Pre-Flight FC Mission (${simUnifiedItems.size} MAVLink Items)",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF81D4FA)
+                                    )
+                                    if (simUnifiedItems.isEmpty()) {
+                                        Text(
+                                            text = "Add waypoints on Map (or load Demo Route) to preview full TO→S1→S2→LOITER→DO_JUMP→LAND sequence.",
+                                            fontSize = 9.sp,
+                                            color = Color(0xFFB0BEC5)
+                                        )
+                                    } else {
+                                        simUnifiedItems.forEach { item ->
+                                            val extra = when (item.cmd) {
+                                                MissionCmd.DO_JUMP -> " → SEQ ${item.p1.toInt()} (${item.p2.toInt()}x loops)"
+                                                MissionCmd.NAV_TAKEOFF -> " @ ${item.altM.roundToInt()}m (pitch ${item.p1.roundToInt()}°)"
+                                                MissionCmd.RTL -> " (Home)"
+                                                else -> " @ ${item.altM.roundToInt()}m"
+                                            }
+                                            Text(
+                                                text = "SEQ ${item.seq}: ${item.cmd.tag}$extra",
+                                                fontSize = 9.sp,
+                                                color = when (item.cmd) {
+                                                    MissionCmd.S2_WP -> Color(0xFFFFCA28)
+                                                    MissionCmd.S2_LOITER, MissionCmd.DO_JUMP -> Color(0xFF69F0AE)
+                                                    MissionCmd.NAV_LAND, MissionCmd.DO_LAND_START, MissionCmd.RTL -> Color(0xFFFF8A65)
+                                                    else -> Color(0xFFE1F5FE)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

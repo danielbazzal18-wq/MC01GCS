@@ -43,6 +43,8 @@ import com.mc01.gcs.api.ApproachConfig
 import com.mc01.gcs.api.FlightWeather
 import com.mc01.gcs.api.FrameType
 import com.mc01.gcs.api.WingSparType
+import com.mc01.gcs.v61.BatteryProfile
+import com.mc01.gcs.v61.FlightTimeEstimator
 import kotlinx.coroutines.delay
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -294,6 +296,8 @@ internal fun AirframeLabTab(
     aircraftName: String,
     weather: FlightWeather,
     approachConfig: ApproachConfig,
+    batteryProfile: BatteryProfile,
+    onOpenBatteryConfig: () -> Unit,
     airframeSpec: AirframeSpec,
     onAirframeSpecChange: (AirframeSpec) -> Unit,
     cadLabState: CadLabState,
@@ -2277,19 +2281,40 @@ internal fun AirframeLabTab(
                                         "• Throttle @ ${fmt(testAirspeedMs.toDouble(), 0)} m/s: ${if (aeroResult.throttleRequiredPct > 100.0) ">100% (OVER)" else "${fmt(aeroResult.throttleRequiredPct, 0)}%"} • Cruise ${fmt(aeroResult.powerElecW, 0)}W (Peak ${fmt(aeroResult.peakMotorElecW, 0)}W)",
                                         fontSize = 10.sp
                                     )
+                                    val (afFlightMin, afRangeKm) = remember(batteryProfile, aeroResult.powerElecW, testAirspeedMs) {
+                                        FlightTimeEstimator(batteryProfile).estimateFromAeroPower(
+                                            aeroElecPowerW = aeroResult.powerElecW,
+                                            cruiseSpeedMs = testAirspeedMs.toDouble()
+                                        )
+                                    }
+                                    Text(
+                                        text = "• Est. Flight Time (${batteryProfile.capacityMah.toInt()}mAh ${batteryProfile.cells}S ${batteryProfile.chemistry.name}): ${fmt(afFlightMin, 1)} min • Range ${fmt(afRangeKm, 1)} km (incl. Pi 5)",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF69F0AE)
+                                    )
                                 }
                             }
 
-                            Button(
-                                onClick = {
-                                    val recSpd = aeroResult.safeApproachMs.coerceIn(10.0, 48.0)
-                                    onApplyApproachSpeed(recSpd)
-                                    onStatus("Set Net Approach Speed to ${fmt(recSpd, 1)} m/s (1.35x stall)")
-                                },
-                                modifier = Modifier.fillMaxWidth().height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text("Apply Safe Approach (${fmt(aeroResult.safeApproachMs, 1)} m/s) → Net", fontSize = 10.sp, maxLines = 1)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = onOpenBatteryConfig,
+                                    modifier = Modifier.height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Battery (${batteryProfile.capacityMah.toInt()}mAh)", fontSize = 10.sp, maxLines = 1)
+                                }
+                                Button(
+                                    onClick = {
+                                        val recSpd = aeroResult.safeApproachMs.coerceIn(10.0, 48.0)
+                                        onApplyApproachSpeed(recSpd)
+                                        onStatus("Set Net Approach Speed to ${fmt(recSpd, 1)} m/s (1.35x stall)")
+                                    },
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Safe Appr (${fmt(aeroResult.safeApproachMs, 1)} m/s) → Net", fontSize = 10.sp, maxLines = 1)
+                                }
                             }
                         }
                     }
