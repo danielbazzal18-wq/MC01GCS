@@ -161,7 +161,11 @@ class FlightTimeEstimator(var profile: BatteryProfile = BatteryProfile()) {
     private var simWhUsed = 0.0
     private var simSoc = 1.0
     private var simPowerEmaW = profile.cruiseWatts()
-    private var lastSimState = resetSim(1.0)
+    private var lastSimState: SimBatteryState = SimBatteryState()
+
+    init {
+        resetSim(1.0)
+    }
 
     fun haversineM(a: MissionPoint, b: MissionPoint): Double {
         val r = 6378137.0
