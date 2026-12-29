@@ -513,6 +513,7 @@ internal fun Sim3DTab(
         mutableStateOf((testedAirframe?.flapClBoostMax ?: 0.0) > 0.0)
     }
     var flapDeployPct by remember { mutableFloatStateOf(0f) }
+    var liveAutoFlapPct by remember { mutableFloatStateOf(0f) }
 
     // 3D Terrain & Weather Overlay toggles
     var showSatTexture by remember { mutableStateOf(true) }
@@ -1428,6 +1429,16 @@ internal fun Sim3DTab(
                 baseTargetSpd.coerceIn(6f, maxSpdCap)
             }
 
+            val autoFlapTarget = when {
+                !latestFlapsEnabled || latestFrame.isMultirotor -> 0f
+                nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE -> if (nextMotorCut) 90f else 75f
+                nextStage == SimDetectStage.DUAL_SCAN || nextStage == SimDetectStage.DOWN_REAPPROACH || nextStage == SimDetectStage.S2_INBOUND_SCAN -> 30f
+                abs(cur.rollRad) > 0.45f || cur.airspeedMs < 14f -> 25f
+                else -> 0f
+            }
+            val effFlapPctNow = if (latestFlapsEnabled) max(latestFlapPct, autoFlapTarget) else 0f
+            liveAutoFlapPct = effFlapPctNow
+
             // Dynamic Thrust-vs-Drag Propulsion Integration when a Tested Airframe is active!
             var liveThrottlePct = if (nextMotorCut) 0 else 60
             var isUnderpowered = false
@@ -1444,7 +1455,7 @@ internal fun Sim3DTab(
                 val eOsw = if (isWing) 0.78 else 0.83
                 val cd0 = if (isWing) 0.028 else 0.039
                 val activeFlapBoost = if (latestFlapsEnabled && testedAf.flapClBoostMax > 0.0) {
-                    testedAf.flapClBoostMax * (latestFlapPct.toDouble() / 100.0)
+                    testedAf.flapClBoostMax * (effFlapPctNow.toDouble() / 100.0)
                 } else {
                     0.0
                 }
@@ -1509,9 +1520,9 @@ internal fun Sim3DTab(
             // Evaluate aerodynamic stall condition BEFORE control surface mixing so stalling breaks control authority!
             val rawBaseStallMs = testedAf?.stallSpeedMs ?: if (latestFrame.isMultirotor) 0.0 else 9.0
             // Deployed wing flaps raise CLmax -> genuinely lowers Vstall!
-            val flapStallScale = if (testedAf != null && latestFlapsEnabled && latestFlapPct > 1f && testedAf.flapClBoostMax > 0.0) {
+            val flapStallScale = if (testedAf != null && latestFlapsEnabled && effFlapPctNow > 1f && testedAf.flapClBoostMax > 0.0) {
                 val baseClMax = if (latestFrame == FrameType.FLYING_WING) 1.15 else 1.38
-                val boost = testedAf.flapClBoostMax * (latestFlapPct.toDouble() / 100.0)
+                val boost = testedAf.flapClBoostMax * (effFlapPctNow.toDouble() / 100.0)
                 sqrt(baseClMax / (baseClMax + boost))
             } else {
                 1.0
@@ -1816,7 +1827,7 @@ internal fun Sim3DTab(
             val elevonRollCmd = (newRoll + predictiveRollFfRad * 0.55f) / 0.72f
             val rNorm = elevonRollCmd.coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
             val yNorm = (headingErr / 1.2f).coerceIn(-1f, 1f)
-            val flapDelta = if (latestFlapsEnabled) (latestFlapPct / 100f * 400f).roundToInt() else 0
+            val flapDelta = if (latestFlapsEnabled) (effFlapPctNow / 100f * 400f).roundToInt() else 0
 
             val ch2: Int
             val ch3: Int
@@ -2084,7 +2095,7 @@ internal fun Sim3DTab(
                             reliefScale = demReliefScale,
                             flight = flight,
                             showWingFlaps = wingFlapsEnabled,
-                            flapDeployPct = flapDeployPct,
+                            flapDeployPct = if (wingFlapsEnabled) max(flapDeployPct, liveAutoFlapPct) else 0f,
                             showTailXRay = showTailXRay,
                             s2LoiterMode = s2LoiterMode,
                             customLoiterOffsets = customLoiterOffsets,
@@ -3168,16 +3179,32 @@ internal fun Sim3DTab(
                                         checked = wingFlapsEnabled,
                                         onCheckedChange = { enabled ->
                                             wingFlapsEnabled = enabled
-                                            if (!enabled) flapDeployPct = 0f
+                                            if (!enabled) {
+                                                flapDeployPct = 0f
+                                                liveAutoFlapPct = 0f
+                                                flight = flight.copy(
+                                                    ch4Pwm = if (frameType == FrameType.FLYING_WING) 1500 else flight.ch4Pwm,
+                                                    ch5Pwm = 1500
+                                                )
+                                            }
                                         }
                                     )
                                 }
 
                                 if (wingFlapsEnabled) {
-                                    Text("Flap Deflection: ${flapDeployPct.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                                    val effShowPct = max(flapDeployPct, liveAutoFlapPct)
+                                    Text("Flap Deflection: ${flapDeployPct.roundToInt()}% (Live ${effShowPct.roundToInt()}%)", style = MaterialTheme.typography.bodySmall)
                                     Slider(
                                         value = flapDeployPct,
-                                        onValueChange = { flapDeployPct = it },
+                                        onValueChange = {
+                                            flapDeployPct = it
+                                            val d = (max(it, liveAutoFlapPct) / 100f * 400f).roundToInt()
+                                            flight = if (frameType == FrameType.FLYING_WING) {
+                                                flight.copy(ch4Pwm = (1500 + d).coerceIn(1000, 2000), ch5Pwm = (1500 - d).coerceIn(1000, 2000))
+                                            } else {
+                                                flight.copy(ch5Pwm = (1500 + d).coerceIn(1000, 2000))
+                                            }
+                                        },
                                         valueRange = 0f..100f,
                                         modifier = Modifier.height(28.dp)
                                     )
