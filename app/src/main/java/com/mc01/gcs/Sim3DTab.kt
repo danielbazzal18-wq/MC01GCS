@@ -1326,8 +1326,8 @@ internal fun Sim3DTab(
                                 prevPt = prevSnakePt,
                                 curPt = curSnakePt,
                                 nextPt = nxtSnakePt,
-                                airspeedMs = cur.airspeedMs,
-                                maxBankRad = 0.72f,
+                                airspeedMs = max(cur.airspeedMs, cur.groundSpeedMs),
+                                maxBankRad = 0.84f,
                                 minCaptureM = snakeCaptureR,
                                 isMultirotor = false
                             )
@@ -1373,8 +1373,8 @@ internal fun Sim3DTab(
                             prevPt = prevNavWp.pos,
                             curPt = wpTarget.pos,
                             nextPt = nextNavWp?.pos,
-                            airspeedMs = cur.airspeedMs,
-                            maxBankRad = 0.72f,
+                            airspeedMs = max(cur.airspeedMs, cur.groundSpeedMs),
+                            maxBankRad = 0.84f,
                             minCaptureM = 24f,
                             isMultirotor = false
                         )
@@ -1597,7 +1597,7 @@ internal fun Sim3DTab(
                 vy = (effAirspeed * sin(newPitch) - (3.5f + 5.5f * stallSev)).coerceIn(-22.0f, -4.2f)
             } else {
                 // Normal attached airflow: crisp fixed-wing control authority
-                val maxBank = if (nextStage == SimDetectStage.STAGE2_FRONT || nextStage == SimDetectStage.DOWN_REAPPROACH) 0.80f else 0.72f
+                val maxBank = if (nextStage == SimDetectStage.STAGE2_FRONT || nextStage == SimDetectStage.DOWN_REAPPROACH) 0.88f else 0.84f
                 val rollGain = when {
                     nextStage == SimDetectStage.STAGE2_FRONT -> 1.85f
                     nextStage == SimDetectStage.DOWN_REAPPROACH -> 1.70f
@@ -1605,7 +1605,7 @@ internal fun Sim3DTab(
                     else -> 1.25f
                 }
                 val desiredRoll = (headingErr * rollGain + predictiveRollFfRad + turbRoll).coerceIn(-maxBank, maxBank)
-                val rollRespRate = if (nextPreBanking) 6.4f else 5.2f
+                val rollRespRate = if (nextPreBanking) 8.0f else 6.8f
                 newRoll = cur.rollRad + (desiredRoll - cur.rollRad) * min(1f, dt * rollRespRate)
                 val turnRate = ((9.81f * tan(newRoll)) / effAirspeed).coerceIn(-1.60f, 1.60f)
                 newHeading = wrapPi(cur.headingRad + turnRate * dt)
