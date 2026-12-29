@@ -1827,7 +1827,20 @@ internal fun Sim3DTab(
             val elevonRollCmd = (newRoll + predictiveRollFfRad * 0.55f) / 0.72f
             val rNorm = elevonRollCmd.coerceIn(-1f, 1f) * if (latestInvertRoll) -1f else 1f
             val yNorm = (headingErr / 1.2f).coerceIn(-1f, 1f)
-            val flapDelta = if (latestFlapsEnabled) (effFlapPctNow / 100f * 400f).roundToInt() else 0
+            val autoFlapDyn = when {
+                !latestFlapsEnabled || latestFrame.isMultirotor -> 0f
+                nextStage == SimDetectStage.STAGE2_FRONT && appCfg.approachMode == ApproachMode.NET_CAPTURE -> if (nextMotorCut) 90f else 75f
+                nextStage == SimDetectStage.DUAL_SCAN || nextStage == SimDetectStage.DOWN_REAPPROACH || nextStage == SimDetectStage.S2_INBOUND_SCAN -> 30f
+                else -> max(
+                    ((abs(cur.rollRad) - 0.18f) / 0.55f).coerceIn(0f, 1f) * 32f,
+                    ((16f - cur.airspeedMs) / 6f).coerceIn(0f, 1f) * 25f
+                )
+            }
+            val effFlapDyn = if (latestFlapsEnabled) max(latestFlapPct, autoFlapDyn) else 0f
+            liveAutoFlapPct = effFlapDyn
+            val flapDelta = if (latestFlapsEnabled) (effFlapDyn / 100f * 360f).roundToInt() else 0
+            val flapRollAssist = if (latestFlapsEnabled) (rNorm * 180f).roundToInt() else 0
+            val flapPitchAssist = if (latestFlapsEnabled) (pNorm * 120f).roundToInt() else 0
 
             val ch2: Int
             val ch3: Int
@@ -1838,22 +1851,22 @@ internal fun Sim3DTab(
                 FrameType.FLYING_WING -> {
                     ch2 = (1500f + pNorm * 320f + rNorm * 320f).roundToInt().coerceIn(1000, 2000)
                     ch3 = (1500f + pNorm * 320f - rNorm * 320f).roundToInt().coerceIn(1000, 2000)
-                    ch4 = (1500 + flapDelta).coerceIn(1000, 2000)
-                    ch5 = (1500 - flapDelta).coerceIn(1000, 2000)
+                    ch4 = (1500 + flapDelta + flapPitchAssist + flapRollAssist).coerceIn(1000, 2000)
+                    ch5 = (1500 - flapDelta - flapPitchAssist + flapRollAssist).coerceIn(1000, 2000)
                 }
 
                 FrameType.STANDARD_PLANE -> {
                     ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000)
                     ch3 = (1500f + pNorm * 400f).roundToInt().coerceIn(1000, 2000)
                     ch4 = (1500f + yNorm * 360f).roundToInt().coerceIn(1000, 2000)
-                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)
+                    ch5 = (1500 + flapDelta + flapPitchAssist).coerceIn(1000, 2000)
                 }
 
                 FrameType.VTAIL_PLANE -> {
                     ch2 = (1500f + rNorm * 400f).roundToInt().coerceIn(1000, 2000)
                     ch3 = (1500f + pNorm * 300f + yNorm * 300f).roundToInt().coerceIn(1000, 2000)
                     ch4 = (1500f + pNorm * 300f - yNorm * 300f).roundToInt().coerceIn(1000, 2000)
-                    ch5 = (1500 + flapDelta).coerceIn(1000, 2000)
+                    ch5 = (1500 + flapDelta + flapPitchAssist).coerceIn(1000, 2000)
                 }
 
                 FrameType.QUADROTOR -> {
@@ -3064,6 +3077,12 @@ internal fun Sim3DTab(
                             Text("Live Steering Output (${frameType.shortLabel})", fontWeight = FontWeight.Bold, fontSize = 11.sp)
                             ServoBarRow("CH2 ${frameType.ch2Label}", flight.ch2Pwm, Color(0xFF4FC3F7))
                             ServoBarRow("CH3 ${frameType.ch3Label}", flight.ch3Pwm, Color(0xFF81C784))
+                            if (wingFlapsEnabled && !frameType.isMultirotor) {
+                                if (frameType == FrameType.FLYING_WING) {
+                                    ServoBarRow("CH4 ${frameType.ch4Label}", flight.ch4Pwm, Color(0xFFFFB74D))
+                                }
+                                ServoBarRow("CH5 ${frameType.ch5Label}", flight.ch5Pwm, Color(0xFFFF8A65))
+                            }
                         }
                     }
 

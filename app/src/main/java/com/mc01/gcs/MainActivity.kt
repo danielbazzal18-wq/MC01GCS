@@ -323,6 +323,34 @@ private fun GroundStationApp(
     var linkState by remember { mutableStateOf(LinkState.DISCONNECTED) }
     var telemetry by remember { mutableStateOf(TelemetryPacket()) }
     var statusMessage by remember { mutableStateOf("Disconnected — connect via USB, Wi-Fi, or 4G VPN") }
+
+    // Persistent Airframe Storage (auto-loads uploaded .STL/.OBJ, flaps & deployed 3D Sim profile on launch)
+    val airframeAppCtx = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    var airframeStorageReady by remember { mutableStateOf(false) }
+    var airframeTouchedByUser by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            AirframeStorage.load(airframeAppCtx)
+        }
+        if (loaded != null && !airframeTouchedByUser) {
+            cadLabState = loaded.cadLabState
+            testedAirframe = loaded.testedAirframe
+            val label = loaded.testedAirframe?.sourceLabel
+                ?: loaded.cadLabState.importedRawMesh?.sourceLabel
+                ?: loaded.cadLabState.assemblyParts.firstOrNull()?.name
+                ?: "Saved Airframe"
+            statusMessage = "Loaded saved airframe: $label"
+        }
+        airframeStorageReady = true
+    }
+    androidx.compose.runtime.LaunchedEffect(airframeStorageReady, airframeTouchedByUser, cadLabState, testedAirframe) {
+        if (airframeStorageReady && airframeTouchedByUser) {
+            kotlinx.coroutines.delay(350L)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                AirframeStorage.save(airframeAppCtx, cadLabState, testedAirframe)
+            }
+        }
+    }
     var selectedTab by remember { mutableStateOf(GcsTab.HUD) }
 
     // Shared mission, map & flight-track weather state
@@ -824,10 +852,12 @@ private fun GroundStationApp(
                             val clamped = newThrustG.coerceIn(100, 40000)
                             updateAirframeSpec(airframeSpec.copy(motorThrustGrams = clamped))
                             testedAirframe?.let { curProf ->
+                                airframeTouchedByUser = true
                                 testedAirframe = recomputeTestedProfilePropulsion(curProf, clamped, frameType, flightWeather)
                             }
                         },
                         onClearTestedAirframe = {
+                            airframeTouchedByUser = true
                             testedAirframe = null
                             postStatus("Reverted 3D Sim to generic ${frameType.displayName} model")
                         },
@@ -856,9 +886,10 @@ private fun GroundStationApp(
                         airframeSpec = airframeSpec,
                         onAirframeSpecChange = ::updateAirframeSpec,
                         cadLabState = cadLabState,
-                        onCadLabStateChange = { cadLabState = it },
+                        onCadLabStateChange = { airframeTouchedByUser = true; cadLabState = it },
                         deployedAirframe = testedAirframe,
                         onDeployToSim3D = { profile ->
+                            airframeTouchedByUser = true
                             testedAirframe = profile
                             val curAppr = approachConfig.approachSpeedMs
                             val minSafeAppr = profile.safeApproachMs.coerceIn(10.0, 48.0)
